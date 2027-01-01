@@ -1,3 +1,4 @@
+pub mod check;
 pub mod lint;
 pub mod who;
 
@@ -14,6 +15,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check ownership approvals on a pull request.
+    Check(check::CheckArgs),
     /// Show who can approve a file.
     Who(who::WhoArgs),
     /// Validate OWNERS files and config.
@@ -33,6 +36,7 @@ pub fn run() -> ExitCode {
 
 fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
+        Command::Check(args) => check::run(args),
         Command::Who(args) => who::run(args),
         Command::Lint(args) => lint::run(args),
     }
