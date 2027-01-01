@@ -6,10 +6,7 @@ use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 
 use crate::git::{find_repo_root, list_tracked_files};
-use crate::migrate::{
-    compare_approvers, convert_from_codeowners, convert_from_codeowners_plus,
-    format_comparison_report, write_generated_files,
-};
+use crate::migrate::{self, codeowners, codeowners_plus};
 use crate::templates;
 
 /// CLI arguments for `codeowned init`.
@@ -39,15 +36,15 @@ pub fn run(args: InitArgs) -> Result<ExitCode> {
 
     let tracked = list_tracked_files(&repo_root)?;
     let migration = match source {
-        MigrationSource::Codeowners => convert_from_codeowners(&repo_root, &tracked)?,
-        MigrationSource::CodeownersPlus => convert_from_codeowners_plus(&repo_root, &tracked)?,
+        MigrationSource::Codeowners => codeowners::convert(&repo_root, &tracked)?,
+        MigrationSource::CodeownersPlus => codeowners_plus::convert(&repo_root, &tracked)?,
     };
-    let summary = compare_approvers(&tracked, &migration)?;
-    write_generated_files(&repo_root, &migration, args.force)?;
+    let comparison = migrate::compare(&migration)?;
+    migrate::write_files(&repo_root, &migration, args.force)?;
     for warning in &migration.warnings {
         eprintln!("warning: {warning}");
     }
-    print!("{}", format_comparison_report(&summary));
+    print!("{}", migrate::format_report(&comparison, &migration));
     Ok(ExitCode::SUCCESS)
 }
 

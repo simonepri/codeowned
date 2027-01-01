@@ -59,10 +59,18 @@ struct PullRequestFacts {
     write_access: HashSet<String>,
 }
 
-enum EvaluatedPr {
-    Skipped,
-    Evaluated(Verdict),
+enum Outcome {
+    /// The PR changed while it was being checked. The newer event has its own run.
+    Superseded,
+    Decided(Box<PullRequestFacts>, Verdict),
     Failed(anyhow::Error),
+}
+
+/// The one result that all PRs with the same head commit share.
+struct CombinedResult {
+    verdict: &'static str,
+    state: &'static str,
+    description: String,
 }
 
 struct BaseAnalysis {
@@ -101,11 +109,34 @@ pub fn run(args: CheckArgs) -> Result<ExitCode> {
         client.post_status(&repo, &head_sha, "pending", &args.status_name, desc)?;
     }
 
-    let mut outcomes = Vec::with_capacity(targets.len());
-    for target in &targets {
-        outcomes.push(process_one_pr(&args, &client, &repo, target, &token));
+    let outcomes: Vec<Outcome> = targets
+        .iter()
+        .map(|target| evaluate_pr(&client, &repo, target, &token))
+        .collect();
+    if outcomes.iter().any(|o| matches!(o, Outcome::Superseded)) {
+        println!("skipping: a pull request changed during evaluation");
+        write_output("verdict", "skipped")?;
+        return Ok(ExitCode::SUCCESS);
     }
-    publish_combined_status(&args, &client, &repo, &head_sha, outcomes)
+
+    // The status comes first: merging depends on it, and comments may fail.
+    let result = combine(&outcomes);
+    if args.dry_run {
+        println!("verdict={}", result.verdict);
+    } else if args.post_status {
+        let name = &args.status_name;
+        client.post_status(&repo, &head_sha, result.state, name, &result.description)?;
+    }
+    write_output("verdict", result.verdict)?;
+
+    let mut first_error = None;
+    for (target, outcome) in targets.iter().zip(outcomes) {
+        report_outcome(&args, &client, &repo, &target.pull_request, &outcome);
+        if let Outcome::Failed(err) = outcome {
+            first_error.get_or_insert(err);
+        }
+    }
+    first_error.map_or(Ok(ExitCode::SUCCESS), Err)
 }
 
 fn find_target_prs(
@@ -245,60 +276,90 @@ fn filter_protected_prs(
     Ok(targets)
 }
 
-fn process_one_pr(
-    args: &CheckArgs,
+fn evaluate_pr(
     client: &GitHubClient,
     repo: &str,
     target: &PullRequestTarget,
     token: &str,
-) -> EvaluatedPr {
+) -> Outcome {
     let pr = &target.pull_request;
-    let evaluation = collect_facts(client, repo, pr, &target.base_tip_sha, token)
-        .and_then(|facts| Ok((decide(&facts, &pr.user.login)?, facts)));
-
-    match evaluation {
-        Ok((verdict, facts)) => match client.get_pr(repo, pr.number) {
-            Ok(latest)
-                if latest.head.sha != pr.head.sha || latest.base.ref_name != pr.base.ref_name =>
-            {
-                println!(
-                    "skipping PR #{}: head or base branch changed during evaluation",
-                    pr.number
-                );
-                EvaluatedPr::Skipped
-            }
-            Ok(_) => {
-                if let Err(err) = notify_pr_verdict(args, client, repo, pr, &facts, &verdict) {
-                    return handle_pr_error(args, client, repo, pr, err);
-                }
-                EvaluatedPr::Evaluated(verdict)
-            }
-            Err(err) => handle_pr_error(args, client, repo, pr, err),
+    let evaluate = || {
+        let facts = collect_facts(client, repo, pr, &target.base_tip_sha, token)?;
+        let verdict = decide(&facts, &pr.user.login)?;
+        Ok((facts, verdict))
+    };
+    let evaluation: Result<_> = evaluate();
+    match client.get_pr(repo, pr.number) {
+        Ok(latest)
+            if latest.head.sha != pr.head.sha || latest.base.ref_name != pr.base.ref_name =>
+        {
+            Outcome::Superseded
+        }
+        Ok(_) => match evaluation {
+            Ok((facts, verdict)) => Outcome::Decided(Box::new(facts), verdict),
+            Err(err) => Outcome::Failed(err),
         },
-        Err(err) => handle_pr_error(args, client, repo, pr, err),
+        Err(err) => Outcome::Failed(err),
     }
 }
 
-fn handle_pr_error(
+/// Returns the worst result: a failure, then a PR that waits for approval, then success.
+fn combine(outcomes: &[Outcome]) -> CombinedResult {
+    if outcomes.iter().any(|o| matches!(o, Outcome::Failed(_))) {
+        return CombinedResult {
+            verdict: "error",
+            state: "error",
+            description: "Couldn't check ownership".into(),
+        };
+    }
+    let verdicts = || {
+        outcomes.iter().filter_map(|outcome| match outcome {
+            Outcome::Decided(_, verdict) => Some(verdict),
+            _ => None,
+        })
+    };
+    if let Some(waiting) = verdicts().find(|v| v.status == OverallStatus::Waiting) {
+        return CombinedResult {
+            verdict: "waiting",
+            state: "pending",
+            description: headline_text(waiting),
+        };
+    }
+    CombinedResult {
+        verdict: "approved",
+        state: "success",
+        description: verdicts().next().map(headline_text).unwrap_or_default(),
+    }
+}
+
+/// Comments and requests reviews. Failures here are warnings, since the verdict is already out.
+fn report_outcome(
     args: &CheckArgs,
     client: &GitHubClient,
     repo: &str,
     pr: &PullRequest,
-    err: anyhow::Error,
-) -> EvaluatedPr {
-    let msg = format!("{err:#}");
+    outcome: &Outcome,
+) {
+    let comment = match outcome {
+        Outcome::Superseded => return,
+        Outcome::Decided(_, verdict) => format_verdict_comment(verdict, &pr.user.login),
+        Outcome::Failed(err) => format_error_comment(&format!("{err:#}")),
+    };
     if args.dry_run {
-        println!("{}", format_error_comment(&msg));
-    } else if !pr.draft {
-        let body = format_error_comment(&msg);
-        if let Err(comment_err) = client.upsert_comment(repo, pr.number, COMMENT_MARKER, &body) {
-            eprintln!(
-                "warning: failed to post error comment on PR #{}: {comment_err:#}",
-                pr.number
-            );
+        println!("{comment}");
+        return;
+    }
+    if pr.draft {
+        return;
+    }
+    if let Err(err) = client.upsert_comment(repo, pr.number, COMMENT_MARKER, &comment) {
+        eprintln!("warning: failed to comment on PR #{}: {err:#}", pr.number);
+    }
+    if let Outcome::Decided(facts, verdict) = outcome {
+        if let Err(err) = request_reviews(client, repo, pr, facts, verdict) {
+            eprintln!("warning: failed to request reviewers: {err:#}");
         }
     }
-    EvaluatedPr::Failed(err)
 }
 
 fn collect_facts(
@@ -656,141 +717,40 @@ fn validate_head_changes(
     Ok(())
 }
 
-fn notify_pr_verdict(
-    args: &CheckArgs,
+/// Requests the owners the verdict names, except people and teams that were already asked.
+fn request_reviews(
     client: &GitHubClient,
     repo: &str,
     pr: &PullRequest,
     facts: &PullRequestFacts,
     verdict: &Verdict,
 ) -> Result<()> {
-    let comment = format_verdict_comment(verdict, &pr.user.login);
-    if args.dry_run {
-        println!("{comment}");
-        return Ok(());
-    }
-    if pr.draft {
-        return Ok(());
-    }
-    if let Err(err) = client.upsert_comment(repo, pr.number, COMMENT_MARKER, &comment) {
-        eprintln!("warning: failed to post PR comment: {err:#}");
-    }
-
-    let mut skip_users: HashSet<&str> = facts.reviewed_logins.iter().map(String::as_str).collect();
-    skip_users.extend(
-        pr.requested_reviewers
+    let already_asked = |login: &String| {
+        let requested = pr
+            .requested_reviewers
             .iter()
-            .map(|user| user.login.as_str()),
-    );
-    let user_requests: Vec<String> = verdict
+            .any(|user| user.login == *login);
+        // GitHub drops people from `requested_reviewers` once they review.
+        requested || facts.reviewed_logins.contains(login)
+    };
+    let users: Vec<String> = verdict
         .user_requests
         .iter()
-        .filter(|login| !skip_users.contains(login.as_str()))
+        .filter(|login| !already_asked(login))
         .cloned()
         .collect();
 
-    let skip_teams: HashSet<&str> = pr
-        .requested_teams
-        .iter()
-        .map(|team| team.slug.as_str())
-        .collect();
-    let repo_org = repo
-        .split_once('/')
-        .map(|(org, _)| org.to_ascii_lowercase());
-    let team_requests: Vec<String> = verdict
+    // GitHub only accepts teams of the organization that owns the repository.
+    let organization = repo.split('/').next().unwrap_or_default();
+    let teams: Vec<String> = verdict
         .team_requests
         .iter()
-        .filter_map(|team_key| {
-            let (org, slug) = team_key.split_once('/')?;
-            (repo_org.as_deref() == Some(org) && !skip_teams.contains(slug))
-                .then(|| slug.to_string())
-        })
+        .filter_map(|team| team.split_once('/'))
+        .filter(|(org, _)| org.eq_ignore_ascii_case(organization))
+        .map(|(_, slug)| slug.to_string())
+        .filter(|slug| !pr.requested_teams.iter().any(|team| team.slug == *slug))
         .collect();
-
-    if !user_requests.is_empty() || !team_requests.is_empty() {
-        if let Err(err) = client.request_reviewers(repo, pr.number, &user_requests, &team_requests)
-        {
-            eprintln!("warning: failed to request reviewers: {err:#}");
-        }
-    }
-    Ok(())
-}
-
-fn publish_combined_status(
-    args: &CheckArgs,
-    client: &GitHubClient,
-    repo: &str,
-    head_sha: &str,
-    outcomes: Vec<EvaluatedPr>,
-) -> Result<ExitCode> {
-    let mut first_error: Option<anyhow::Error> = None;
-    let mut waiting_verdicts = Vec::new();
-    let mut passed_verdicts = Vec::new();
-
-    for outcome in outcomes {
-        match outcome {
-            EvaluatedPr::Skipped => {}
-            EvaluatedPr::Failed(err) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-            EvaluatedPr::Evaluated(verdict) => match verdict.status {
-                OverallStatus::Waiting => waiting_verdicts.push(verdict),
-                OverallStatus::Approved | OverallStatus::ApprovedParentOnly => {
-                    passed_verdicts.push(verdict);
-                }
-            },
-        }
-    }
-
-    if let Some(err) = first_error {
-        if args.dry_run {
-            println!("verdict=error");
-        } else if args.post_status {
-            let _ = client.post_status(
-                repo,
-                head_sha,
-                "error",
-                &args.status_name,
-                "Couldn't check ownership",
-            );
-        }
-        let _ = write_output("verdict", "error");
-        return Err(err);
-    }
-
-    if waiting_verdicts.is_empty() && passed_verdicts.is_empty() {
-        write_output("verdict", "skipped")?;
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let (label, state, description) = if !waiting_verdicts.is_empty() {
-        let desc = if waiting_verdicts.len() == 1 {
-            headline_text(&waiting_verdicts[0])
-        } else {
-            format!(
-                "Waiting on owner approval across {} pull requests",
-                waiting_verdicts.len()
-            )
-        };
-        ("waiting", "pending", desc)
-    } else {
-        let desc = if passed_verdicts.len() == 1 {
-            headline_text(&passed_verdicts[0])
-        } else {
-            "Approved by owners".into()
-        };
-        ("approved", "success", desc)
-    };
-
-    if args.dry_run {
-        println!("verdict={label}");
-    } else if args.post_status {
-        client.post_status(repo, head_sha, state, &args.status_name, &description)?;
-    }
-    write_output("verdict", label)?;
-    Ok(ExitCode::SUCCESS)
+    client.request_reviewers(repo, pr.number, &users, &teams)
 }
 
 fn parse_config(files: &OwnershipFiles) -> Result<Config> {

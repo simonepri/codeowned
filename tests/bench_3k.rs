@@ -77,9 +77,7 @@ fn benchmark_3000_changed_files_under_one_second() {
 
 #[test]
 fn benchmark_22000_files_migration_comparison_under_two_seconds() {
-    use codeowned::migrate::{
-        compare_approvers, convert_from_codeowners_plus, format_comparison_report,
-    };
+    use codeowned::migrate::{codeowners_plus, compare, format_report};
 
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path();
@@ -117,9 +115,9 @@ fn benchmark_22000_files_migration_comparison_under_two_seconds() {
     }
 
     let start = Instant::now();
-    let migration = convert_from_codeowners_plus(root, &tracked).unwrap();
-    let report = compare_approvers(&tracked, &migration).unwrap();
-    let text = format_comparison_report(&report);
+    let migration = codeowners_plus::convert(root, &tracked).unwrap();
+    let report = compare(&migration).unwrap();
+    let text = format_report(&report, &migration);
     let elapsed = start.elapsed();
 
     println!("22000-file migration comparison took {:?}", elapsed);

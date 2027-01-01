@@ -28,6 +28,7 @@ struct MockState {
     commit_pulls_override: Option<Vec<Value>>,
     pr_head_sha_on_reread: Option<String>,
     pr_base_sha_on_reread: Option<String>,
+    pr_base_ref_on_reread: Option<String>,
     pr_draft: bool,
     requested_reviewers: Vec<String>,
     requested_teams: Vec<String>,
@@ -186,7 +187,11 @@ fn route_request(
         } else {
             st.pr_base_sha.clone()
         };
-        return (200, pr_json(&st, st.pr_number, &head_sha, &base_sha), None);
+        let reply = pr_json(&st, st.pr_number, &head_sha, &base_sha);
+        if let Some(new_ref) = st.pr_base_ref_on_reread.take() {
+            st.pr_base_ref = new_ref;
+        }
+        return (200, reply, None);
     }
 
     if method == "GET" && path.starts_with("/repos/my-org/repo/pulls/") && !path[26..].contains('/')
@@ -1214,6 +1219,79 @@ fn head_moved_during_evaluation_skipped() {
     // Only the early pending status was posted; no verdict status or comment.
     assert_eq!(mock.state.lock().unwrap().posted_statuses.len(), 1);
     assert!(mock.state.lock().unwrap().comments.is_empty());
+}
+
+#[test]
+fn retargeting_one_of_two_prs_mid_run_never_turns_the_commit_green() {
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@alice\n");
+    repo.write("file.rs", "v1\n");
+    let base_sha = repo.commit("base");
+    repo.checkout_new("feature");
+    repo.write("file.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let mut state = base_state(&base_sha, &head_sha, &["author", "alice"]);
+    state.extra_prs = vec![json!({
+        "number": 43,
+        "state": "open",
+        "draft": false,
+        "user": { "login": "author" },
+        "head": { "ref": "feature", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
+        "base": { "ref": "release", "sha": base_sha, "repo": { "full_name": "my-org/repo" } },
+        "requested_reviewers": [],
+        "requested_teams": []
+    })];
+    let approval = json!({
+        "user": { "login": "alice" }, "state": "APPROVED", "commit_id": head_sha,
+        "submitted_at": "2026-01-01T00:00:00Z"
+    });
+    state.pr_reviews.insert(42, vec![]);
+    state.pr_reviews.insert(43, vec![approval]);
+    state.pr_base_ref_on_reread = Some("next".into());
+
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    let run = run_check(&repo, &mock.base_url, 42, &gh_out);
+    assert!(run.status.success());
+    let output = fs::read_to_string(&gh_out).unwrap();
+    assert!(output.contains("verdict=skipped"), "{output}");
+
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.posted_statuses.len(), 1);
+    assert_eq!(st.posted_statuses[0]["state"], "pending");
+    assert!(st.comments.is_empty());
+}
+
+#[test]
+fn posts_the_verdict_before_comments_and_review_requests() {
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@alice\n");
+    repo.write("file.rs", "v1\n");
+    let base_sha = repo.commit("base");
+    repo.checkout_new("feature");
+    repo.write("file.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let mock = MockGitHub::start(
+        &repo.path,
+        base_state(&base_sha, &head_sha, &["author", "alice"]),
+    );
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    let run = run_check(&repo, &mock.base_url, 42, &gh_out);
+    assert!(run.status.success());
+
+    let st = mock.state.lock().unwrap();
+    let posts: Vec<&str> = st
+        .requests
+        .iter()
+        .filter(|(method, _)| method == "POST")
+        .map(|(_, url)| url.rsplit('/').next().unwrap())
+        .collect();
+    let sha = head_sha.as_str();
+    assert_eq!(posts, [sha, sha, "comments", "requested_reviewers"]);
 }
 
 #[test]
