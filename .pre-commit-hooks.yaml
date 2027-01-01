@@ -1,0 +1,8 @@
+- id: codeowned-lint
+  name: codeowned lint
+  description: Validate OWNERS files, imports, restrictions, and owners.toml
+  entry: codeowned lint
+  language: rust
+  files: (^|/)(owners\.toml|OWNERS|.*_OWNERS|OWNERS_.*)$
+  pass_filenames: true
+  stages: [pre-commit]

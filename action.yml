@@ -1,0 +1,102 @@
+name: "codeowned"
+description: "Google-style OWNERS enforcement for GitHub pull requests"
+author: "simonepri"
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  token:
+    description: "GitHub token with contents:read, pull-requests:write, and statuses:write (and org members:read if teams are used)"
+    required: true
+  status-name:
+    description: "Commit status context name"
+    required: false
+    default: "codeowned"
+  post-status:
+    description: "Whether to post commit statuses to GitHub"
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "Check verdict: approved, waiting, skipped, or error"
+    value: ${{ steps.run.outputs.verdict }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve codeowned binary
+      id: resolve
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        # Filled in by the release workflow before tagging each release.
+        RELEASE_VERSION: ""
+        SHA256_X86_64_LINUX: ""
+        SHA256_AARCH64_LINUX: ""
+        SHA256_X86_64_MACOS: ""
+        SHA256_AARCH64_MACOS: ""
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)
+            TARGET="x86_64-unknown-linux-gnu"
+            EXPECTED_SHA="${SHA256_X86_64_LINUX}"
+            ;;
+          Linux:ARM64)
+            TARGET="aarch64-unknown-linux-gnu"
+            EXPECTED_SHA="${SHA256_AARCH64_LINUX}"
+            ;;
+          macOS:X64)
+            TARGET="x86_64-apple-darwin"
+            EXPECTED_SHA="${SHA256_X86_64_MACOS}"
+            ;;
+          macOS:ARM64)
+            TARGET="aarch64-apple-darwin"
+            EXPECTED_SHA="${SHA256_AARCH64_MACOS}"
+            ;;
+          *)
+            echo "unsupported runner: ${RUNNER_OS}/${RUNNER_ARCH}" >&2
+            exit 1
+            ;;
+        esac
+
+        BIN_DIR="${RUNNER_TEMP:-/tmp}/codeowned-bin"
+        mkdir -p "${BIN_DIR}"
+        BIN="${BIN_DIR}/codeowned"
+
+        if [ -n "${RELEASE_VERSION}" ] && [ -n "${EXPECTED_SHA}" ]; then
+          ARCHIVE="${BIN_DIR}/codeowned-${TARGET}.tar.gz"
+          URL="https://github.com/simonepri/codeowned/releases/download/${RELEASE_VERSION}/codeowned-${TARGET}.tar.gz"
+          curl -fsSL "${URL}" -o "${ARCHIVE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+          else
+            echo "${EXPECTED_SHA}  ${ARCHIVE}" | shasum -a 256 -c -
+          fi
+          tar -xzf "${ARCHIVE}" -C "${BIN_DIR}" codeowned
+          chmod +x "${BIN}"
+        else
+          cargo build --manifest-path "${ACTION_PATH}/Cargo.toml" --release --locked
+          cp "${ACTION_PATH}/target/release/codeowned" "${BIN}"
+        fi
+
+        echo "bin=${BIN}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run codeowned check
+      id: run
+      shell: bash
+      env:
+        BIN: ${{ steps.resolve.outputs.bin }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_STATUS_NAME: ${{ inputs.status-name }}
+        INPUT_POST_STATUS: ${{ inputs.post-status }}
+      run: |
+        set -euo pipefail
+        "${BIN}" check \
+          --token "${INPUT_TOKEN}" \
+          --status-name "${INPUT_STATUS_NAME}" \
+          --post-status "${INPUT_POST_STATUS}"

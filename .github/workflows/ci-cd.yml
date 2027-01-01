@@ -1,0 +1,160 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  bench:
+    name: Bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: release
+      - run: cargo test --release --test bench_3k -- --nocapture
+
+  release-pr:
+    name: Release PR
+    runs-on: ubuntu-latest
+    needs: [lint, test, bench]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  binaries:
+    name: Binaries ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    needs: [lint, test, bench]
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.ref == 'refs/heads/main' && github.event_name == 'push')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build and pack binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${TARGET}"
+          mkdir -p dist
+          tar -C "target/${TARGET}/release" -czf "dist/codeowned-${TARGET}.tar.gz" codeowned
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "dist/codeowned-${TARGET}.tar.gz" | awk '{print $1}' > "dist/codeowned-${TARGET}.tar.gz.sha256"
+          else
+            shasum -a 256 "dist/codeowned-${TARGET}.tar.gz" | awk '{print $1}' > "dist/codeowned-${TARGET}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+
+  publish-release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    needs: [binaries, release-pr]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Fill action.yml checksums and publish if version is untagged
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          TAG="v${VERSION}"
+          if git rev-parse "${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists; skipping release."
+            exit 0
+          fi
+
+          SHA_X86_LINUX=$(cat artifacts/codeowned-x86_64-unknown-linux-gnu.tar.gz.sha256)
+          SHA_ARM_LINUX=$(cat artifacts/codeowned-aarch64-unknown-linux-gnu.tar.gz.sha256)
+          SHA_X86_MACOS=$(cat artifacts/codeowned-x86_64-apple-darwin.tar.gz.sha256)
+          SHA_ARM_MACOS=$(cat artifacts/codeowned-aarch64-apple-darwin.tar.gz.sha256)
+
+          sed -i "s|RELEASE_VERSION: \".*\"|RELEASE_VERSION: \"${TAG}\"|" action.yml
+          sed -i "s|SHA256_X86_64_LINUX: \".*\"|SHA256_X86_64_LINUX: \"${SHA_X86_LINUX}\"|" action.yml
+          sed -i "s|SHA256_AARCH64_LINUX: \".*\"|SHA256_AARCH64_LINUX: \"${SHA_ARM_LINUX}\"|" action.yml
+          sed -i "s|SHA256_X86_64_MACOS: \".*\"|SHA256_X86_64_MACOS: \"${SHA_X86_MACOS}\"|" action.yml
+          sed -i "s|SHA256_AARCH64_MACOS: \".*\"|SHA256_AARCH64_MACOS: \"${SHA_ARM_MACOS}\"|" action.yml
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add action.yml
+          git commit -m "chore: set release checksums for ${TAG}"
+          git tag "${TAG}"
+          git push origin HEAD:main "${TAG}"
+
+          gh release create "${TAG}" \
+            artifacts/codeowned-*.tar.gz \
+            artifacts/codeowned-*.tar.gz.sha256 \
+            --draft --title "${TAG}" --generate-notes
+          cargo publish --locked
+          gh release edit "${TAG}" --draft=false
