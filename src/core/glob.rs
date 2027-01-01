@@ -14,26 +14,8 @@
 //
 // Modified for codeowned (ported from Gerrit's GlobMatcher and FindOwnersGlobMatcher).
 
-use std::fmt;
-
+use anyhow::{bail, Result};
 use regex::{Regex, RegexBuilder};
-
-const MAX_PATTERN_LEN: usize = 4096;
-const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GlobError {
-    pub pattern: String,
-    pub message: String,
-}
-
-impl fmt::Display for GlobError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid glob {:?}: {}", self.pattern, self.message)
-    }
-}
-
-impl std::error::Error for GlobError {}
 
 /// Java NIO-compatible glob matcher backed by a linear-time finite automaton (`regex`).
 #[derive(Debug, Clone)]
@@ -47,18 +29,20 @@ impl PartialEq for Glob {
         self.raw == other.raw
     }
 }
-
 impl Eq for Glob {}
 
 impl Glob {
-    /// Compiles a Java NIO glob pattern.
-    pub fn parse(pattern: &str) -> Result<Self, GlobError> {
-        compile_glob(pattern, false)
+    pub fn parse(pattern: &str) -> Result<Self> {
+        compile(pattern, "", false)
     }
 
-    /// Compiles a find-owners glob pattern (implicitly prefixed with `{**/,}`).
-    pub fn parse_find_owners(pattern: &str) -> Result<Self, GlobError> {
-        compile_glob(pattern, true)
+    pub fn parse_find_owners(pattern: &str) -> Result<Self> {
+        compile(pattern, "(?:.*/|)", false)
+    }
+
+    /// Root globs (`[[restricted]]`) where `**/` matches zero or more directories.
+    pub fn parse_root(pattern: &str) -> Result<Self> {
+        compile(pattern, "", true)
     }
 
     pub fn as_str(&self) -> &str {
@@ -70,59 +54,45 @@ impl Glob {
     }
 }
 
-fn compile_glob(pattern: &str, match_subdirectories: bool) -> Result<Glob, GlobError> {
-    if pattern.len() > MAX_PATTERN_LEN {
-        return Err(GlobError {
-            pattern: pattern.to_string(),
-            message: format!("pattern exceeds {MAX_PATTERN_LEN} bytes"),
-        });
+fn compile(pat: &str, prefix: &str, zero_dir: bool) -> Result<Glob> {
+    if pat.len() > 4096 {
+        bail!("invalid glob {pat:?}: exceeds 4096 bytes");
     }
-
-    let inner = translate_glob(pattern).map_err(|message| GlobError {
-        pattern: pattern.to_string(),
-        message,
-    })?;
-
-    let prefix = if match_subdirectories { "(?:.*/|)" } else { "" };
-    let full = format!("^(?s:{prefix}{inner})$");
-    let regex = RegexBuilder::new(&full)
-        .size_limit(REGEX_SIZE_LIMIT)
+    let inner =
+        translate(pat, zero_dir).map_err(|msg| anyhow::anyhow!("invalid glob {pat:?}: {msg}"))?;
+    let regex = RegexBuilder::new(&format!("^(?s:{prefix}{inner})$"))
+        .size_limit(1024 * 1024)
         .build()
-        .map_err(|err| GlobError {
-            pattern: pattern.to_string(),
-            message: err.to_string(),
-        })?;
-
+        .map_err(|e| anyhow::anyhow!("invalid glob {pat:?}: {e}"))?;
     Ok(Glob {
-        raw: pattern.to_string(),
+        raw: pat.into(),
         regex,
     })
 }
 
-fn translate_glob(pattern: &str) -> Result<String, String> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::with_capacity(pattern.len() * 2);
-    let mut i = 0;
-    let mut brace_depth = 0usize;
-
-    while i < chars.len() {
-        match chars[i] {
+fn translate(pat: &str, zero_dir: bool) -> std::result::Result<String, String> {
+    let cs: Vec<char> = pat.chars().collect();
+    let (mut out, mut i, mut depth) = (String::with_capacity(pat.len() * 2), 0, 0usize);
+    while i < cs.len() {
+        match cs[i] {
             '\\' => {
                 i += 1;
-                if i >= chars.len() {
-                    return Err("trailing escape '\\'".to_string());
-                }
-                push_escaped_char(&mut out, chars[i]);
+                let &c = cs.get(i).ok_or("trailing escape '\\'")?;
+                esc(&mut out, c, r"\.+*?()|[]{}^$");
                 i += 1;
             }
             '*' => {
-                let mut count = 0;
-                while i < chars.len() && chars[i] == '*' {
-                    count += 1;
+                let start = i;
+                while cs.get(i) == Some(&'*') {
                     i += 1;
                 }
-                if count >= 2 {
-                    out.push_str(".*");
+                if i - start >= 2 {
+                    if zero_dir && cs.get(i) == Some(&'/') {
+                        out.push_str("(?:.*/|)");
+                        i += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
                 } else {
                     out.push_str("[^/]*");
                 }
@@ -132,137 +102,94 @@ fn translate_glob(pattern: &str) -> Result<String, String> {
                 i += 1;
             }
             '{' => {
-                brace_depth += 1;
+                depth += 1;
                 out.push_str("(?:");
                 i += 1;
             }
             '}' => {
-                if brace_depth == 0 {
-                    return Err("unmatched '}'".to_string());
+                if depth == 0 {
+                    return Err("unmatched '}'".into());
                 }
-                brace_depth -= 1;
+                depth -= 1;
                 out.push(')');
                 i += 1;
             }
-            ',' if brace_depth > 0 => {
+            ',' if depth > 0 => {
                 out.push('|');
                 i += 1;
             }
             '[' => {
-                let (class_re, next_i) = translate_char_class(&chars, i)?;
-                out.push_str(&class_re);
-                i = next_i;
+                let (re, next) = translate_class(&cs, i)?;
+                out.push_str(&re);
+                i = next;
             }
-            ch => {
-                push_escaped_char(&mut out, ch);
+            c => {
+                esc(&mut out, c, r"\.+*?()|[]{}^$");
                 i += 1;
             }
         }
     }
-
-    if brace_depth > 0 {
-        return Err("unclosed '{'".to_string());
+    if depth > 0 {
+        return Err("unclosed '{'".into());
     }
-
     Ok(out)
 }
 
-fn translate_char_class(chars: &[char], start: usize) -> Result<(String, usize), String> {
+fn translate_class(cs: &[char], start: usize) -> std::result::Result<(String, usize), String> {
     let mut i = start + 1;
-    let mut negate = false;
-    if i < chars.len() && chars[i] == '!' {
-        negate = true;
+    let neg = cs.get(i) == Some(&'!');
+    if neg {
         i += 1;
     }
-
-    if i >= chars.len() {
-        return Err("unclosed '['".to_string());
+    let &first = cs.get(i).ok_or("unclosed '['")?;
+    if first == ']' {
+        return Err("empty character class '[]'".into());
     }
-    if chars[i] == ']' {
-        return Err("empty character class '[]'".to_string());
-    }
-
-    let mut body = String::new();
-    let mut prev_char: Option<char> = None;
-    let mut in_range = false;
-
-    while i < chars.len() && chars[i] != ']' {
-        let ch = match chars[i] {
-            '\\' => {
-                i += 1;
-                if i >= chars.len() {
-                    return Err("trailing escape '\\' in character class".to_string());
-                }
-                chars[i]
-            }
-            '/' => return Err("explicit '/' is not allowed in character class".to_string()),
-            ch => ch,
+    let (mut body, mut prev, mut in_range) = (String::new(), None, false);
+    while i < cs.len() && cs[i] != ']' {
+        let ch = if cs[i] == '\\' {
+            i += 1;
+            *cs.get(i).ok_or("trailing escape '\\' in character class")?
+        } else {
+            cs[i]
         };
-
         if ch == '/' {
-            return Err("explicit '/' is not allowed in character class".to_string());
+            return Err("explicit '/' is not allowed in character class".into());
         }
-
-        if ch == '-'
-            && !in_range
-            && prev_char.is_some()
-            && i + 1 < chars.len()
-            && chars[i + 1] != ']'
-        {
+        let range = ch == '-' && !in_range && prev.is_some();
+        if range && cs.get(i + 1).is_some_and(|&c| c != ']') {
             in_range = true;
             body.push('-');
             i += 1;
             continue;
         }
-
         if in_range {
-            if let Some(start_ch) = prev_char {
-                if start_ch > ch {
-                    return Err(format!("invalid character range '{start_ch}-{ch}'"));
-                }
+            if prev.is_some_and(|s| s > ch) {
+                return Err(format!("invalid character range '{}-{ch}'", prev.unwrap()));
             }
-            in_range = false;
-            prev_char = None;
+            (in_range, prev) = (false, None);
         } else {
-            prev_char = Some(ch);
+            prev = Some(ch);
         }
-
-        push_class_char(&mut body, ch);
+        esc(&mut body, ch, r"\[]^-&~");
         i += 1;
     }
-
-    if i >= chars.len() || chars[i] != ']' {
-        return Err("unclosed '['".to_string());
+    if cs.get(i) != Some(&']') {
+        return Err("unclosed '['".into());
     }
-
-    let re = if negate {
+    let re = if neg {
         format!("[^/{body}]")
     } else {
-        // Intersect with [^/] so ranges like [.-0] never match '/'.
         format!("[{body}&&[^/]]")
     };
-
     Ok((re, i + 1))
 }
 
-fn push_class_char(out: &mut String, ch: char) {
-    match ch {
-        '\\' | '[' | ']' | '^' | '-' | '&' => {
-            out.push('\\');
-            out.push(ch);
-        }
-        _ => out.push(ch),
+fn esc(out: &mut String, ch: char, specials: &str) {
+    if specials.contains(ch) {
+        out.push('\\');
     }
-}
-
-fn push_escaped_char(out: &mut String, ch: char) {
-    match ch {
-        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
-            out.push('\\');
-            out.push(ch);
-        }
-        _ => out.push(ch),
-    }
+    out.push(ch);
 }
 
 #[cfg(test)]

@@ -179,9 +179,9 @@ per-file *.txt=*
 #[test]
 fn per_file_include_is_an_error() {
     let err = parse("a/OWNERS", "per-file foo=include /foo/bar/OWNERS").unwrap_err();
-    assert_eq!(err.file, "a/OWNERS");
-    assert_eq!(err.line, 1);
-    assert!(err.message.contains("include"));
+    let msg = err.to_string();
+    assert!(msg.starts_with("a/OWNERS:1:"), "{msg}");
+    assert!(msg.contains("include"), "{msg}");
 }
 
 #[parameterized(
@@ -211,8 +211,7 @@ fn per_file_include_is_an_error() {
 fn invalid_lines_fail_with_file_and_line(bad_line: &str) {
     let content = format!("{EMAIL_1}\n{bad_line}\n{EMAIL_2}\n");
     let err = parse("sub/OWNERS", &content).unwrap_err();
-    assert_eq!(err.file, "sub/OWNERS");
-    assert_eq!(err.line, 2);
+    assert!(err.to_string().starts_with("sub/OWNERS:2:"), "{err}");
 }
 
 #[parameterized(

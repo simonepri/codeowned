@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use anyhow::{bail, Result};
 use serde::Deserialize;
 
 use crate::core::glob::Glob;
 use crate::core::owners_file::{is_valid_owners_filename, OwnerRef};
+use crate::core::ownership::resolve_import_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -17,8 +19,8 @@ pub enum IdentityMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnownedPolicy {
-    Allow,
     #[default]
+    Allow,
     Deny,
 }
 
@@ -32,47 +34,30 @@ pub enum RequestReviews {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct RootGlob(pub Glob);
+
+impl TryFrom<String> for RootGlob {
+    type Error = String;
+    fn try_from(pat: String) -> std::result::Result<Self, String> {
+        if pat.starts_with('/') {
+            return Err(format!(
+                "restricted pattern {pat:?} must not start with '/'"
+            ));
+        }
+        Glob::parse_root(&pat).map(Self).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawRestrictedRule {
-    files: Vec<String>,
-    owners: String,
+pub struct RestrictedRule {
+    pub files: Vec<RootGlob>,
+    pub owners: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-struct RawConfig {
-    identity: IdentityMode,
-    default_domain: Option<String>,
-    unowned: UnownedPolicy,
-    self_approval: bool,
-    request_reviews: RequestReviews,
-    trusted_pushers: Vec<String>,
-    restricted: Vec<RawRestrictedRule>,
-    identities: BTreeMap<String, String>,
-}
-
-impl Default for RawConfig {
-    fn default() -> Self {
-        Self {
-            identity: IdentityMode::Github,
-            default_domain: None,
-            unowned: UnownedPolicy::Deny,
-            self_approval: true,
-            request_reviews: RequestReviews::Direct,
-            trusted_pushers: Vec::new(),
-            restricted: Vec::new(),
-            identities: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestrictedRule {
-    pub files: Vec<Glob>,
-    pub owners_path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub identity: IdentityMode,
     pub default_domain: Option<String>,
@@ -89,7 +74,7 @@ impl Default for Config {
         Self {
             identity: IdentityMode::Github,
             default_domain: None,
-            unowned: UnownedPolicy::Deny,
+            unowned: UnownedPolicy::Allow,
             self_approval: true,
             request_reviews: RequestReviews::Direct,
             trusted_pushers: Vec::new(),
@@ -110,152 +95,84 @@ pub enum ResolvedOwner {
 impl fmt::Display for ResolvedOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::User(login) => write!(f, "@{login}"),
+            Self::User(u) => write!(f, "@{u}"),
             Self::Team { org, slug } => write!(f, "@{org}/{slug}"),
-            Self::UnmappedEmail(email) => write!(f, "{email}"),
+            Self::UnmappedEmail(e) => write!(f, "{e}"),
             Self::Wildcard => write!(f, "*"),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigError {
-    pub message: String,
-}
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid owners.toml: {}", self.message)
-    }
-}
-
-impl std::error::Error for ConfigError {}
-
 impl Config {
-    pub fn parse(content: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(content).map_err(|err| ConfigError {
-            message: err.to_string(),
-        })?;
-
-        if let Some(domain) = &raw.default_domain {
-            if domain.is_empty() || domain.contains('@') || domain.chars().any(char::is_whitespace)
-            {
-                return Err(ConfigError {
-                    message: format!("invalid default_domain: {domain:?}"),
-                });
+    pub fn parse(content: &str) -> Result<Self> {
+        let mut cfg: Self =
+            toml::from_str(content).map_err(|e| anyhow::anyhow!("invalid owners.toml: {e}"))?;
+        if let Some(d) = &mut cfg.default_domain {
+            *d = d.to_ascii_lowercase();
+            if d.is_empty() || d.contains('@') || d.chars().any(char::is_whitespace) {
+                bail!("invalid owners.toml: invalid default_domain {d:?}");
             }
         }
-
-        let mut trusted_pushers = Vec::with_capacity(raw.trusted_pushers.len());
-        for pusher in raw.trusted_pushers {
-            let normalized = pusher.trim().trim_start_matches('@');
-            if normalized.is_empty() || normalized.chars().any(char::is_whitespace) {
-                return Err(ConfigError {
-                    message: format!("invalid trusted_pusher: {pusher:?}"),
-                });
+        for p in &mut cfg.trusted_pushers {
+            let norm = p.trim().trim_start_matches('@').to_ascii_lowercase();
+            if norm.is_empty() || norm.chars().any(char::is_whitespace) {
+                bail!("invalid owners.toml: invalid trusted_pusher {p:?}");
             }
-            trusted_pushers.push(normalized.to_ascii_lowercase());
+            *p = norm;
         }
-
-        let mut restricted = Vec::with_capacity(raw.restricted.len());
-        for (idx, entry) in raw.restricted.into_iter().enumerate() {
-            if entry.files.is_empty() {
-                return Err(ConfigError {
-                    message: format!("restricted[{idx}].files cannot be empty"),
-                });
+        for (i, r) in cfg.restricted.iter_mut().enumerate() {
+            if r.files.is_empty() {
+                bail!("invalid owners.toml: restricted[{i}].files cannot be empty");
             }
-            let mut globs = Vec::with_capacity(entry.files.len());
-            for pattern in entry.files {
-                if pattern.starts_with('/') {
-                    return Err(ConfigError {
-                        message: format!(
-                            "restricted[{idx}].files pattern {pattern:?} must be repository-relative without a leading '/'"
-                        ),
-                    });
-                }
-                let glob = Glob::parse(&pattern).map_err(|err| ConfigError {
-                    message: format!("restricted[{idx}].files: {err}"),
-                })?;
-                globs.push(glob);
+            let norm = normalize_repo_path(&r.owners).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !is_valid_owners_filename(&norm) {
+                bail!("invalid owners.toml: restricted[{i}].owners must be an OWNERS file");
             }
-            let owners_path = normalize_repo_path(&entry.owners).map_err(|err| ConfigError {
-                message: format!("restricted[{idx}].owners: {err}"),
-            })?;
-            if !is_valid_owners_filename(&owners_path) {
-                return Err(ConfigError {
-                    message: format!(
-                        "restricted[{idx}].owners must name OWNERS, <PREFIX>_OWNERS, or OWNERS_<suffix>: {:?}",
-                        entry.owners
-                    ),
-                });
-            }
-            restricted.push(RestrictedRule {
-                files: globs,
-                owners_path,
-            });
+            r.owners = norm;
         }
-
-        let mut identities = BTreeMap::new();
-        for (key, value) in raw.identities {
-            let k = key.trim().to_ascii_lowercase();
-            let v = value.trim().trim_start_matches('@').to_string();
-            if k.is_empty() || v.is_empty() || v.chars().any(char::is_whitespace) {
-                return Err(ConfigError {
-                    message: format!("invalid identity mapping {key:?} = {value:?}"),
-                });
+        let mut ids = BTreeMap::new();
+        for (k, v) in cfg.identities {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim().trim_start_matches('@').to_ascii_lowercase();
+            if kl.is_empty() || vl.is_empty() || vl.chars().any(char::is_whitespace) {
+                bail!("invalid owners.toml: invalid identity mapping {k:?} = {v:?}");
             }
-            identities.insert(k, v);
+            ids.insert(kl, vl);
         }
-
-        Ok(Self {
-            identity: raw.identity,
-            default_domain: raw.default_domain,
-            unowned: raw.unowned,
-            self_approval: raw.self_approval,
-            request_reviews: raw.request_reviews,
-            trusted_pushers,
-            restricted,
-            identities,
-        })
+        cfg.identities = ids;
+        Ok(cfg)
     }
 
-    pub fn resolve_owner(&self, owner: &OwnerRef) -> Result<ResolvedOwner, String> {
+    pub fn resolve_owner(&self, owner: &OwnerRef) -> Result<ResolvedOwner> {
         match owner {
             OwnerRef::Wildcard => Ok(ResolvedOwner::Wildcard),
-            OwnerRef::Handle(login) => Ok(ResolvedOwner::User(login.clone())),
+            OwnerRef::Handle(u) => Ok(ResolvedOwner::User(u.clone())),
             OwnerRef::Team { org, slug } => Ok(ResolvedOwner::Team {
                 org: org.clone(),
                 slug: slug.clone(),
             }),
             OwnerRef::ShortEmail(local) => {
-                let Some(domain) = &self.default_domain else {
-                    return Err(format!(
-                        "cannot resolve '{local}@' without default_domain in owners.toml"
-                    ));
-                };
-                let full = format!("{local}@{domain}");
-                Ok(self.lookup_email(&full))
+                let d = self.default_domain.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("cannot resolve '{local}@' without default_domain")
+                })?;
+                Ok(self.lookup_email(&format!("{local}@{d}")))
             }
-            OwnerRef::Email(email) => Ok(self.lookup_email(email)),
+            OwnerRef::Email(e) => Ok(self.lookup_email(e)),
         }
     }
 
     pub fn is_trusted_pusher(&self, login: &str) -> bool {
-        let lower = login.to_ascii_lowercase();
-        self.trusted_pushers.iter().any(|p| p == &lower)
+        self.trusted_pushers.iter().any(|p| p == login)
     }
 
     fn lookup_email(&self, email: &str) -> ResolvedOwner {
-        let lower = email.to_ascii_lowercase();
-        if let Some(login) = self.identities.get(&lower) {
-            return ResolvedOwner::User(login.clone());
+        if let Some(u) = self.identities.get(email) {
+            return ResolvedOwner::User(u.clone());
         }
-        if let (Some(default_domain), Some((local, domain))) =
-            (&self.default_domain, lower.split_once('@'))
-        {
-            if domain.eq_ignore_ascii_case(default_domain) {
-                if let Some(login) = self.identities.get(local) {
-                    return ResolvedOwner::User(login.clone());
+        if let (Some(dd), Some((local, dom))) = (&self.default_domain, email.split_once('@')) {
+            if dom == dd {
+                if let Some(u) = self.identities.get(local) {
+                    return ResolvedOwner::User(u.clone());
                 }
             }
         }
@@ -263,27 +180,12 @@ impl Config {
     }
 }
 
-pub fn normalize_repo_path(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+pub fn normalize_repo_path(raw: &str) -> std::result::Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
         return Err(format!("invalid path {raw:?}"));
     }
-    let mut parts = Vec::new();
-    for seg in trimmed.trim_start_matches('/').split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if parts.pop().is_none() {
-                    return Err(format!("path {raw:?} escapes repository root"));
-                }
-            }
-            _ => parts.push(seg),
-        }
-    }
-    if parts.is_empty() {
-        return Err(format!("empty path {raw:?}"));
-    }
-    Ok(parts.join("/"))
+    resolve_import_path("", &format!("/{t}"))
 }
 
 #[cfg(test)]

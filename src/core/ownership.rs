@@ -14,74 +14,13 @@
 //
 // Modified for codeowned (ported from Gerrit's PathCodeOwners and CodeOwnerConfigHierarchy).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use anyhow::{bail, Result};
 
 use crate::core::config::{Config, ResolvedOwner};
-use crate::core::owners_file::{self, ImportMode, ImportRef, OwnerRef, OwnersFile};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileRead {
-    Found(String),
-    Missing,
-    NotRegularFile { kind: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadError {
-    pub path: String,
-    pub message: String,
-}
-
-impl fmt::Display for ReadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "failed to read {}: {}", self.path, self.message)
-    }
-}
-
-impl std::error::Error for ReadError {}
-
-/// Single I/O boundary for reading repository files by repo-relative path.
-pub trait FileReader {
-    fn read_file(&self, repo_relative_path: &str) -> Result<FileRead, ReadError>;
-}
-
-/// In-memory `FileReader` for unit tests and simulations.
-#[derive(Debug, Clone, Default)]
-pub struct MemoryFiles {
-    entries: BTreeMap<String, Result<FileRead, String>>,
-}
-
-impl MemoryFiles {
-    pub fn insert(&mut self, path: impl Into<String>, content: impl Into<String>) {
-        self.entries
-            .insert(path.into(), Ok(FileRead::Found(content.into())));
-    }
-
-    pub fn insert_non_regular(&mut self, path: impl Into<String>, kind: impl Into<String>) {
-        self.entries.insert(
-            path.into(),
-            Ok(FileRead::NotRegularFile { kind: kind.into() }),
-        );
-    }
-
-    pub fn insert_error(&mut self, path: impl Into<String>, message: impl Into<String>) {
-        self.entries.insert(path.into(), Err(message.into()));
-    }
-}
-
-impl FileReader for MemoryFiles {
-    fn read_file(&self, repo_relative_path: &str) -> Result<FileRead, ReadError> {
-        match self.entries.get(repo_relative_path) {
-            Some(Ok(res)) => Ok(res.clone()),
-            Some(Err(message)) => Err(ReadError {
-                path: repo_relative_path.to_string(),
-                message: message.clone(),
-            }),
-            None => Ok(FileRead::Missing),
-        }
-    }
-}
+use crate::core::files::{FileEntry, OwnershipFiles};
+use crate::core::owners_file::{self, ImportMode, OwnerRef, OwnersFile, PerFileRule};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerGrant {
@@ -89,7 +28,6 @@ pub struct OwnerGrant {
     pub owners_file: String,
     pub line: usize,
     pub imported_from: Option<String>,
-    /// Directory distance from the target file (`0` = file's own folder, `usize::MAX` = root, or restriction).
     pub layer_index: usize,
 }
 
@@ -97,7 +35,6 @@ pub struct OwnerGrant {
 pub struct NoParentStop {
     pub owners_file: String,
     pub line: Option<usize>,
-    pub per_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,113 +53,80 @@ impl FileOwnership {
             .any(|g| matches!(g.owner, ResolvedOwner::Wildcard))
     }
 
-    /// Returns whether any rule covered this file (even if owners are unmapped or wildcard).
     pub fn is_covered(&self) -> bool {
         self.restricted_by.is_some() || !self.grants.is_empty() || self.noparent.is_some()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnershipError {
-    pub path: String,
-    pub message: String,
-}
-
-impl fmt::Display for OwnershipError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.path, self.message)
-    }
-}
-
-impl std::error::Error for OwnershipError {}
-
-pub struct OwnershipResolver<'a, R: FileReader> {
-    reader: &'a R,
+pub struct OwnershipResolver<'a> {
+    files: &'a OwnershipFiles,
     config: &'a Config,
     cache: HashMap<String, Option<OwnersFile>>,
 }
 
-impl<'a, R: FileReader> OwnershipResolver<'a, R> {
-    pub fn new(reader: &'a R, config: &'a Config) -> Self {
+impl<'a> OwnershipResolver<'a> {
+    pub fn new(files: &'a OwnershipFiles, config: &'a Config) -> Self {
         Self {
-            reader,
+            files,
             config,
             cache: HashMap::new(),
         }
     }
 
-    pub fn resolve(&mut self, file_path: &str) -> Result<FileOwnership, OwnershipError> {
-        let mut warnings = Vec::new();
-
-        // Check `[[restricted]]` rules first; overlapping restrictions fail safely.
-        let matching_restrictions: Vec<_> = self
-            .config
-            .restricted
-            .iter()
-            .filter(|rule| rule.files.iter().any(|g| g.matches(file_path)))
-            .collect();
-
-        if matching_restrictions.len() > 1 {
-            let names: Vec<_> = matching_restrictions
-                .iter()
-                .map(|r| r.owners_path.as_str())
-                .collect();
-            return Err(OwnershipError {
-                path: file_path.to_string(),
-                message: format!(
-                    "multiple [[restricted]] entries match this path ({}); overlaps are not allowed",
-                    names.join(", ")
-                ),
-            });
+    pub fn resolve(&mut self, file_path: &str) -> Result<FileOwnership> {
+        let mut restricted = Vec::new();
+        for r in &self.config.restricted {
+            if r.files.iter().any(|g| g.0.matches(file_path)) {
+                restricted.push(r.owners.as_str());
+            }
         }
-
-        if let Some(restriction) = matching_restrictions.first() {
-            let grants = self.resolve_restricted_owners(&restriction.owners_path, &mut warnings)?;
+        if restricted.len() > 1 {
+            let names = restricted.join(", ");
+            bail!("{file_path}: multiple [[restricted]] entries match ({names}); overlaps are not allowed");
+        }
+        if let Some(&op) = restricted.first() {
+            let parsed =
+                self.require_owners(op, &format!("restricted owners file '{op}' does not exist"))?;
+            let (grants, _, warnings) = self.resolve_layer(op, &parsed, "", 0)?;
             return Ok(FileOwnership {
-                path: file_path.to_string(),
-                restricted_by: Some(restriction.owners_path.clone()),
+                path: file_path.into(),
+                restricted_by: Some(op.into()),
                 grants,
                 noparent: None,
                 warnings,
             });
         }
 
-        let mut grants = Vec::new();
-        let mut noparent = None;
-        let mut layer_index = 0usize;
-
-        for dir in ancestor_dirs(file_path) {
-            let owners_path = if dir.is_empty() {
-                "OWNERS".to_string()
+        let (mut grants, mut noparent, mut warnings, mut layer) = (Vec::new(), None, Vec::new(), 0);
+        let mut dir = file_path.rsplit_once('/').map_or("", |(d, _)| d);
+        loop {
+            let op = if dir.is_empty() {
+                "OWNERS".into()
             } else {
                 format!("{dir}/OWNERS")
             };
-            let rel_target = if dir.is_empty() {
+            let rel = if dir.is_empty() {
                 file_path
             } else {
-                file_path
-                    .strip_prefix(&format!("{dir}/"))
-                    .unwrap_or(file_path)
+                &file_path[dir.len() + 1..]
             };
-
-            let Some(owners_file) = self.load_owners_file(&owners_path)? else {
-                continue;
-            };
-
-            let resolved =
-                self.resolve_owners_file(&owners_path, &owners_file, rel_target, layer_index)?;
-            grants.extend(resolved.grants);
-            warnings.extend(resolved.warnings);
-
-            if let Some(stop) = resolved.noparent {
-                noparent = Some(stop);
+            if let Some(parsed) = self.load_owners(&op)? {
+                let (g, np, w) = self.resolve_layer(&op, &parsed, rel, layer)?;
+                grants.extend(g);
+                warnings.extend(w);
+                if np.is_some() {
+                    noparent = np;
+                    break;
+                }
+                layer += 1;
+            }
+            if dir.is_empty() {
                 break;
             }
-            layer_index += 1;
+            dir = dir.rsplit_once('/').map_or("", |(p, _)| p);
         }
-
         Ok(FileOwnership {
-            path: file_path.to_string(),
+            path: file_path.into(),
             restricted_by: None,
             grants,
             noparent,
@@ -230,339 +134,178 @@ impl<'a, R: FileReader> OwnershipResolver<'a, R> {
         })
     }
 
-    /// Resolves global owners (plus `include`/`file:` imports) of a single `OWNERS` file without
-    /// directory inheritance. Used for `[[restricted]]` owner lists and `set noparent` checks.
-    pub fn resolve_file_only_global(
-        &mut self,
-        owners_path: &str,
-    ) -> Result<(Vec<OwnerGrant>, Vec<String>), OwnershipError> {
-        let mut warnings = Vec::new();
-        let Some(parsed) = self.load_owners_file(owners_path)? else {
-            return Err(OwnershipError {
-                path: owners_path.to_string(),
-                message: "OWNERS file does not exist".to_string(),
-            });
-        };
-        let resolved = self.resolve_owners_file(owners_path, &parsed, "", 0)?;
-        warnings.extend(resolved.warnings);
-        Ok((resolved.grants, warnings))
+    pub fn resolve_file_global(&mut self, path: &str) -> Result<Vec<OwnerGrant>> {
+        let parsed = self.require_owners(path, &format!("{path}: OWNERS file does not exist"))?;
+        Ok(self.resolve_layer(path, &parsed, "", 0)?.0)
     }
 
-    fn resolve_restricted_owners(
+    pub fn collect_included_per_file(
         &mut self,
-        owners_path: &str,
-        warnings: &mut Vec<String>,
-    ) -> Result<Vec<OwnerGrant>, OwnershipError> {
-        let Some(parsed) = self.load_owners_file(owners_path)? else {
-            return Err(OwnershipError {
-                path: owners_path.to_string(),
-                message: format!("restricted owners file '{owners_path}' does not exist"),
-            });
-        };
-        let resolved = self.resolve_owners_file(owners_path, &parsed, "", 0)?;
-        warnings.extend(resolved.warnings);
-        Ok(resolved.grants)
+        path: &str,
+        parsed: &OwnersFile,
+    ) -> Result<Vec<(String, PerFileRule)>> {
+        let (mut out, mut seen) = (Vec::new(), HashSet::from([path.to_string()]));
+        let mut q = VecDeque::from([(path.to_string(), parsed.clone())]);
+        while let Some((cur, f)) = q.pop_front() {
+            for r in &f.per_file {
+                out.push((cur.clone(), r.clone()));
+            }
+            for i in f.imports.iter().filter(|i| i.mode == ImportMode::All) {
+                let t = resolve_import_path(&cur, &i.path)
+                    .map_err(|m| anyhow::anyhow!("{cur}:{}: {m}", i.line))?;
+                if seen.insert(t.clone()) {
+                    let imp = self.require_owners(
+                        &t,
+                        &format!("{cur}:{}: imported file '{t}' does not exist", i.line),
+                    )?;
+                    q.push_back((t, imp));
+                }
+            }
+        }
+        Ok(out)
     }
 
-    fn load_owners_file(&mut self, path: &str) -> Result<Option<OwnersFile>, OwnershipError> {
+    pub fn load_owners(&mut self, path: &str) -> Result<Option<OwnersFile>> {
         if let Some(cached) = self.cache.get(path) {
             return Ok(cached.clone());
         }
-
-        let content = match self.reader.read_file(path) {
-            Ok(FileRead::Found(text)) => text,
-            Ok(FileRead::Missing) => {
-                self.cache.insert(path.to_string(), None);
-                return Ok(None);
+        let parsed = match self.files.get(path) {
+            None => None,
+            Some(FileEntry::NotRegular(k)) => {
+                bail!("{path}: OWNERS file is a {k}, expected a regular file")
             }
-            Ok(FileRead::NotRegularFile { kind }) => {
-                return Err(OwnershipError {
-                    path: path.to_string(),
-                    message: format!("OWNERS file is a {kind}, expected a regular file"),
-                });
-            }
-            Err(err) => {
-                return Err(OwnershipError {
-                    path: path.to_string(),
-                    message: err.message,
-                });
-            }
+            Some(FileEntry::Regular(text)) => Some(owners_file::parse(path, text)?),
         };
-
-        let parsed = owners_file::parse(path, &content).map_err(|err| OwnershipError {
-            path: path.to_string(),
-            message: format!("line {}: {}", err.line, err.message),
-        })?;
-        self.cache.insert(path.to_string(), Some(parsed.clone()));
-        Ok(Some(parsed))
+        self.cache.insert(path.into(), parsed.clone());
+        Ok(parsed)
     }
 
-    fn resolve_owners_file(
+    fn require_owners(&mut self, path: &str, missing_msg: &str) -> Result<OwnersFile> {
+        self.load_owners(path)?
+            .ok_or_else(|| anyhow::anyhow!("{missing_msg}"))
+    }
+
+    fn resolve_layer(
         &mut self,
         root_path: &str,
-        root_file: &OwnersFile,
+        root: &OwnersFile,
         rel_target: &str,
-        layer_index: usize,
-    ) -> Result<ResolvedFileLayer, OwnershipError> {
-        let mut ignore_parent = root_file.ignore_parent;
-        let mut noparent_stop = if root_file.ignore_parent {
-            Some(NoParentStop {
-                owners_file: root_path.to_string(),
-                line: None,
-                per_file: false,
-            })
-        } else {
-            None
-        };
-        let mut ignore_global = false;
-        let mut warnings = Vec::new();
-
-        let mut global_grants = Vec::new();
-        for g in &root_file.global_owners {
-            global_grants.push(self.make_grant(
-                &g.owner,
-                root_path,
-                g.line,
-                None,
-                layer_index,
-                &mut warnings,
-            )?);
-        }
-
-        let mut per_file_grants = Vec::new();
-        let mut per_file_imports = Vec::new();
-        for rule in &root_file.per_file {
-            if !rel_target.is_empty() && rule.globs.iter().any(|g| g.matches(rel_target)) {
-                if rule.ignore_parent {
-                    ignore_global = true;
-                    ignore_parent = true;
-                    noparent_stop = Some(NoParentStop {
-                        owners_file: root_path.to_string(),
-                        line: Some(rule.line),
-                        per_file: true,
-                    });
-                }
-                for owner in &rule.owners {
-                    per_file_grants.push(self.make_grant(
-                        owner,
-                        root_path,
-                        rule.line,
-                        None,
-                        layer_index,
-                        &mut warnings,
-                    )?);
-                }
-                for imp in &rule.imports {
-                    per_file_imports.push((root_path.to_string(), imp.clone()));
-                }
-            }
-        }
-
-        let global_imports: Vec<(String, ImportRef)> = root_file
-            .imports
-            .iter()
-            .cloned()
-            .map(|imp| (root_path.to_string(), imp))
-            .collect();
-
-        // Resolve global imports and per-file imports with separate cycle trackers so a file
-        // imported via both cannot drop per-file owners when per-file set noparent is active.
-        let imported_global = self.resolve_import_queue(
-            root_path,
-            global_imports,
+        layer_idx: usize,
+    ) -> Result<(Vec<OwnerGrant>, Option<NoParentStop>, Vec<String>)> {
+        let (mut globals, mut pfs, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut noparent, mut ignore_parent, mut ignore_global) = (None, false, false);
+        let mut seen = HashSet::from([(root_path.to_string(), ImportMode::All, false)]);
+        let mut q = VecDeque::from([(
+            ImportMode::All,
+            root_path.to_string(),
             false,
-            rel_target,
-            layer_index,
-            &mut ignore_global,
-            &mut ignore_parent,
-            &mut noparent_stop,
-            &mut per_file_grants,
-            &mut warnings,
-        )?;
-        global_grants.extend(imported_global);
+            root.clone(),
+            false,
+        )]);
 
-        let imported_per_file = self.resolve_import_queue(
-            root_path,
-            per_file_imports,
-            true,
-            rel_target,
-            layer_index,
-            &mut false,
-            &mut false,
-            &mut None,
-            &mut per_file_grants,
-            &mut warnings,
-        )?;
-        per_file_grants.extend(imported_per_file);
-
-        let mut grants = Vec::new();
-        if !ignore_global {
-            grants.extend(global_grants);
-        }
-        grants.extend(per_file_grants);
-
-        let noparent = if ignore_parent { noparent_stop } else { None };
-        Ok(ResolvedFileLayer {
-            grants,
-            noparent,
-            warnings,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_import_queue(
-        &mut self,
-        root_path: &str,
-        initial: Vec<(String, ImportRef)>,
-        as_per_file: bool,
-        rel_target: &str,
-        layer_index: usize,
-        ignore_global: &mut bool,
-        ignore_parent: &mut bool,
-        noparent_stop: &mut Option<NoParentStop>,
-        per_file_grants: &mut Vec<OwnerGrant>,
-        warnings: &mut Vec<String>,
-    ) -> Result<Vec<OwnerGrant>, OwnershipError> {
-        let mut collected = Vec::new();
-        let mut seen: HashSet<(String, ImportMode)> = HashSet::new();
-        seen.insert((root_path.to_string(), ImportMode::All));
-
-        let mut queue: VecDeque<ImportQueueItem> = initial
-            .into_iter()
-            .map(|(from_file, imp)| ImportQueueItem {
-                mode: imp.mode,
-                from_file,
-                import_ref: imp,
-                as_per_file,
-            })
-            .collect();
-
-        while let Some(item) = queue.pop_front() {
-            let resolved_path = resolve_import_path(&item.from_file, &item.import_ref.path)
-                .map_err(|msg| OwnershipError {
-                    path: item.from_file.clone(),
-                    message: format!("line {}: {msg}", item.import_ref.line),
-                })?;
-
-            if !seen.insert((resolved_path.clone(), item.mode)) {
-                continue;
-            }
-
-            let Some(imported) = self.load_owners_file(&resolved_path)? else {
-                return Err(OwnershipError {
-                    path: item.from_file,
-                    message: format!(
-                        "line {}: imported file '{}' does not exist",
-                        item.import_ref.line, resolved_path
-                    ),
+        while let Some((mode, path, is_imp, parsed, as_pf)) = q.pop_front() {
+            let from = is_imp.then(|| root_path.to_string());
+            if !as_pf && mode == ImportMode::All && parsed.ignore_parent {
+                ignore_parent = true;
+                noparent.get_or_insert(NoParentStop {
+                    owners_file: path.clone(),
+                    line: None,
                 });
-            };
-
-            if item.mode == ImportMode::All && imported.ignore_parent {
-                *ignore_parent = true;
-                if noparent_stop.is_none() {
-                    *noparent_stop = Some(NoParentStop {
-                        owners_file: resolved_path.clone(),
-                        line: None,
-                        per_file: false,
-                    });
-                }
             }
-
-            for g in &imported.global_owners {
-                let grant = self.make_grant(
+            for g in &parsed.global_owners {
+                let gr = self.grant(
                     &g.owner,
-                    &resolved_path,
+                    &path,
                     g.line,
-                    Some(root_path.to_string()),
-                    layer_index,
-                    warnings,
+                    from.clone(),
+                    layer_idx,
+                    &mut warnings,
                 )?;
-                if item.as_per_file {
-                    per_file_grants.push(grant);
+                if as_pf {
+                    pfs.push(gr);
                 } else {
-                    collected.push(grant);
+                    globals.push(gr);
                 }
             }
-
-            for rule in &imported.per_file {
-                if item.mode == ImportMode::All
-                    && !rel_target.is_empty()
-                    && rule.globs.iter().any(|g| g.matches(rel_target))
+            let mut next_imps = Vec::new();
+            if mode == ImportMode::All && !rel_target.is_empty() {
+                for r in parsed
+                    .per_file
+                    .iter()
+                    .filter(|r| r.globs.iter().any(|g| g.matches(rel_target)))
                 {
-                    if rule.ignore_parent {
-                        *ignore_global = true;
-                        *ignore_parent = true;
-                        *noparent_stop = Some(NoParentStop {
-                            owners_file: resolved_path.clone(),
-                            line: Some(rule.line),
-                            per_file: true,
+                    if r.ignore_parent && !as_pf {
+                        (ignore_global, ignore_parent) = (true, true);
+                        noparent = Some(NoParentStop {
+                            owners_file: path.clone(),
+                            line: Some(r.line),
                         });
                     }
-                    for owner in &rule.owners {
-                        per_file_grants.push(self.make_grant(
-                            owner,
-                            &resolved_path,
-                            rule.line,
-                            Some(root_path.to_string()),
-                            layer_index,
-                            warnings,
+                    for o in &r.owners {
+                        pfs.push(self.grant(
+                            o,
+                            &path,
+                            r.line,
+                            from.clone(),
+                            layer_idx,
+                            &mut warnings,
                         )?);
                     }
-                    for imp in &rule.imports {
-                        queue.push_back(ImportQueueItem {
-                            mode: ImportMode::GlobalOnly,
-                            from_file: resolved_path.clone(),
-                            import_ref: imp.clone(),
-                            as_per_file: true,
-                        });
+                    for imp in &r.imports {
+                        next_imps.push((ImportMode::GlobalOnly, imp, true));
                     }
                 }
             }
-
-            for imp in &imported.imports {
-                // Transitive imports under a `file:` import stay `GlobalOnly`.
-                let next_mode = if item.mode == ImportMode::GlobalOnly {
+            for imp in &parsed.imports {
+                let nm = if mode == ImportMode::GlobalOnly {
                     ImportMode::GlobalOnly
                 } else {
                     imp.mode
                 };
-                queue.push_back(ImportQueueItem {
-                    mode: next_mode,
-                    from_file: resolved_path.clone(),
-                    import_ref: imp.clone(),
-                    as_per_file: item.as_per_file,
-                });
+                next_imps.push((nm, imp, as_pf));
+            }
+            for (nm, imp, pf) in next_imps {
+                let t = resolve_import_path(&path, &imp.path)
+                    .map_err(|m| anyhow::anyhow!("{path}:{}: {m}", imp.line))?;
+                if seen.insert((t.clone(), nm, pf)) {
+                    let f = self.require_owners(
+                        &t,
+                        &format!("{path}:{}: imported file '{t}' does not exist", imp.line),
+                    )?;
+                    q.push_back((nm, t, true, f, pf));
+                }
             }
         }
-
-        Ok(collected)
+        let mut grants = if ignore_global { Vec::new() } else { globals };
+        grants.extend(pfs);
+        Ok((
+            grants,
+            ignore_parent.then_some(noparent).flatten(),
+            warnings,
+        ))
     }
 
-    fn make_grant(
+    fn grant(
         &self,
         owner: &OwnerRef,
-        owners_file: &str,
+        file: &str,
         line: usize,
         imported_from: Option<String>,
         layer_index: usize,
         warnings: &mut Vec<String>,
-    ) -> Result<OwnerGrant, OwnershipError> {
+    ) -> Result<OwnerGrant> {
         let resolved = self
             .config
             .resolve_owner(owner)
-            .map_err(|message| OwnershipError {
-                path: owners_file.to_string(),
-                message: format!("line {line}: {message}"),
-            })?;
-        if let ResolvedOwner::UnmappedEmail(email) = &resolved {
+            .map_err(|e| anyhow::anyhow!("{file}:{line}: {e}"))?;
+        if let ResolvedOwner::UnmappedEmail(e) = &resolved {
             warnings.push(format!(
-                "{owners_file}:{line}: email '{email}' has no GitHub mapping in owners.toml [identities]"
+                "{file}:{line}: email '{e}' has no GitHub mapping in owners.toml [identities]"
             ));
         }
         Ok(OwnerGrant {
             owner: resolved,
-            owners_file: owners_file.to_string(),
+            owners_file: file.into(),
             line,
             imported_from,
             layer_index,
@@ -570,68 +313,28 @@ impl<'a, R: FileReader> OwnershipResolver<'a, R> {
     }
 }
 
-struct ImportQueueItem {
-    mode: ImportMode,
-    from_file: String,
-    import_ref: ImportRef,
-    as_per_file: bool,
-}
-
-struct ResolvedFileLayer {
-    grants: Vec<OwnerGrant>,
-    noparent: Option<NoParentStop>,
-    warnings: Vec<String>,
-}
-
-/// Resolves an import path relative to the importing file (or repo root if starting with `/`).
-pub fn resolve_import_path(importing_file: &str, import_path: &str) -> Result<String, String> {
-    let mut parts: Vec<&str> = if import_path.starts_with('/') {
+pub fn resolve_import_path(from: &str, import: &str) -> std::result::Result<String, String> {
+    let mut parts: Vec<&str> = if import.starts_with('/') {
         Vec::new()
     } else {
-        match importing_file.rsplit_once('/') {
-            Some((dir, _)) if !dir.is_empty() => dir.split('/').collect(),
-            _ => Vec::new(),
-        }
+        from.rsplit_once('/')
+            .filter(|(d, _)| !d.is_empty())
+            .map_or(Vec::new(), |(d, _)| d.split('/').collect())
     };
-
-    for seg in import_path.trim_start_matches('/').split('/') {
+    for seg in import.trim_start_matches('/').split('/') {
         match seg {
             "" | "." => {}
             ".." => {
                 if parts.pop().is_none() {
-                    return Err(format!(
-                        "import path '{import_path}' escapes repository root"
-                    ));
+                    return Err(format!("import path '{import}' escapes repository root"));
                 }
             }
             _ => parts.push(seg),
         }
     }
-
-    if parts.is_empty() {
-        return Err(format!("invalid import path '{import_path}'"));
-    }
-    Ok(parts.join("/"))
-}
-
-/// Returns ancestor directories from the file's parent directory up to `""` (root).
-pub fn ancestor_dirs(file_path: &str) -> Vec<String> {
-    let mut dirs = Vec::new();
-    let mut cur = match file_path.rsplit_once('/') {
-        Some((dir, _)) => dir,
-        None => "",
-    };
-    loop {
-        dirs.push(cur.to_string());
-        if cur.is_empty() {
-            break;
-        }
-        cur = match cur.rsplit_once('/') {
-            Some((parent, _)) => parent,
-            None => "",
-        };
-    }
-    dirs
+    (!parts.is_empty())
+        .then(|| parts.join("/"))
+        .ok_or_else(|| format!("invalid import path '{import}'"))
 }
 
 #[cfg(test)]

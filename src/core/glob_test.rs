@@ -122,9 +122,24 @@ fn plain_glob_matches(pattern: &str, path: &str, expected: bool) {
     question_mark_no_slash = { "a?c", "a/c", false },
     caret_literal_in_class = { "[^a]", "^", true },
     caret_not_negation_in_class = { "[^a]", "b", false },
+    tilde_in_class = { "foo[~~a]bar", "foo~bar", true },
+    tilde_in_class_no = { "foo[~~a]bar", "fooxbar", false },
 )]
 fn find_owners_glob_matches(pattern: &str, path: &str, expected: bool) {
     let glob = Glob::parse_find_owners(pattern).unwrap();
+    assert_eq!(glob.matches(path), expected);
+}
+
+#[parameterized(
+    zero_dirs = { "src/product/**/*.sql", "src/product/a.sql", true },
+    one_dir = { "src/product/**/*.sql", "src/product/db/a.sql", true },
+    many_dirs = { "src/product/**/*.sql", "src/product/db/v1/a.sql", true },
+    other_dir = { "src/product/**/*.sql", "src/other/a.sql", false },
+    leading_globstar = { "**/*.sql", "a.sql", true },
+    leading_globstar_sub = { "**/*.sql", "a/b.sql", true },
+)]
+fn root_glob_matches_zero_or_more_dirs(pattern: &str, path: &str, expected: bool) {
+    let glob = Glob::parse_root(pattern).unwrap();
     assert_eq!(glob.matches(path), expected);
 }
 

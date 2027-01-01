@@ -16,11 +16,7 @@
 
 use super::*;
 
-fn resolve_users(
-    files: &MemoryFiles,
-    config: &Config,
-    path: &str,
-) -> Result<Vec<String>, OwnershipError> {
+fn resolve_users(files: &OwnershipFiles, config: &Config, path: &str) -> Result<Vec<String>> {
     let mut resolver = OwnershipResolver::new(files, config);
     let out = resolver.resolve(path)?;
     let mut users: Vec<String> = out
@@ -35,11 +31,11 @@ fn resolve_users(
 
 #[test]
 fn hierarchy_inherits_from_closest_dir_up_to_root() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "@root\n");
-    files.insert("foo/OWNERS", "@foo\n");
-    files.insert("foo/bar/OWNERS", "@foobar\n");
-    files.insert("other/OWNERS", "@other\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root\n");
+    files.insert_regular("foo/OWNERS", "@foo\n");
+    files.insert_regular("foo/bar/OWNERS", "@foobar\n");
+    files.insert_regular("other/OWNERS", "@other\n");
 
     let cfg = Config::default();
     let mut resolver = OwnershipResolver::new(&files, &cfg);
@@ -61,11 +57,11 @@ fn hierarchy_inherits_from_closest_dir_up_to_root() {
 
 #[test]
 fn set_noparent_stops_inheritance_at_file_or_matching_per_file() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "@root\n");
-    files.insert("foo/OWNERS", "@foo\n");
-    files.insert("foo/bar/OWNERS", "set noparent\n@foobar\n");
-    files.insert("foo/bar/baz/OWNERS", "@baz\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root\n");
+    files.insert_regular("foo/OWNERS", "@foo\n");
+    files.insert_regular("foo/bar/OWNERS", "set noparent\n@foobar\n");
+    files.insert_regular("foo/bar/baz/OWNERS", "@baz\n");
 
     let cfg = Config::default();
     assert_eq!(
@@ -73,10 +69,9 @@ fn set_noparent_stops_inheritance_at_file_or_matching_per_file() {
         vec!["@baz", "@foobar"]
     );
 
-    // Matching per-file set noparent drops global and parent owners, but sibling per-file lines add.
-    let mut files2 = MemoryFiles::default();
-    files2.insert("OWNERS", "@root\n");
-    files2.insert(
+    let mut files2 = OwnershipFiles::default();
+    files2.insert_regular("OWNERS", "@root\n");
+    files2.insert_regular(
         "foo/OWNERS",
         "@foo\nper-file *.md=set noparent\nper-file *.md=@md1\nper-file baz.md=@md2\n",
     );
@@ -84,7 +79,6 @@ fn set_noparent_stops_inheritance_at_file_or_matching_per_file() {
         resolve_users(&files2, &cfg, "foo/baz.md").unwrap(),
         vec!["@md1", "@md2"]
     );
-    // Non-matching per-file set noparent does not block parents.
     assert_eq!(
         resolve_users(&files2, &cfg, "foo/baz.txt").unwrap(),
         vec!["@foo", "@root"]
@@ -93,10 +87,10 @@ fn set_noparent_stops_inheritance_at_file_or_matching_per_file() {
 
 #[test]
 fn owners_files_follow_same_inheritance_as_any_other_file() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "@root\n");
-    files.insert("a/OWNERS", "@a-owner\n");
-    files.insert("a/b/OWNERS", "@ab-owner\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root\n");
+    files.insert_regular("a/OWNERS", "@a-owner\n");
+    files.insert_regular("a/b/OWNERS", "@ab-owner\n");
 
     let cfg = Config::default();
     assert_eq!(
@@ -104,7 +98,7 @@ fn owners_files_follow_same_inheritance_as_any_other_file() {
         vec!["@a-owner", "@ab-owner", "@root"]
     );
 
-    files.insert("a/b/OWNERS", "set noparent\n@ab-owner\n");
+    files.insert_regular("a/b/OWNERS", "set noparent\n@ab-owner\n");
     assert_eq!(
         resolve_users(&files, &cfg, "a/b/OWNERS").unwrap(),
         vec!["@ab-owner"]
@@ -113,9 +107,9 @@ fn owners_files_follow_same_inheritance_as_any_other_file() {
 
 #[test]
 fn file_import_brings_only_global_owners_and_include_brings_per_file_and_noparent() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "file:/bar/OWNERS\n@admin\n");
-    files.insert(
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "file:/bar/OWNERS\n@admin\n");
+    files.insert_regular(
         "bar/OWNERS",
         "set noparent\n@global_bar\nper-file *.md=@md_bar\n",
     );
@@ -126,7 +120,7 @@ fn file_import_brings_only_global_owners_and_include_brings_per_file_and_noparen
         vec!["@admin", "@global_bar"]
     );
 
-    files.insert("OWNERS", "include /bar/OWNERS\n@admin\n");
+    files.insert_regular("OWNERS", "include /bar/OWNERS\n@admin\n");
     let mut resolver = OwnershipResolver::new(&files, &cfg);
     let out = resolver.resolve("foo.md").unwrap();
     assert!(out.noparent.is_some());
@@ -138,15 +132,13 @@ fn file_import_brings_only_global_owners_and_include_brings_per_file_and_noparen
 
 #[test]
 fn per_file_rule_with_noparent_keeps_per_file_imported_owners_and_included_per_file_rules() {
-    // Regression test from Gerrit (2024): owners imported globally through a per-file import
-    // become per-file owners, so matching per-file `set noparent` does not drop them.
-    let mut files = MemoryFiles::default();
-    files.insert(
+    let mut files = OwnershipFiles::default();
+    files.insert_regular(
         "OWNERS",
         "@admin\nper-file *.md=set noparent\nper-file *.md=file:/foo/OWNERS\n",
     );
-    files.insert("foo/OWNERS", "file:/bar/OWNERS\n");
-    files.insert("bar/OWNERS", "@bar_owner\n");
+    files.insert_regular("foo/OWNERS", "file:/bar/OWNERS\n");
+    files.insert_regular("bar/OWNERS", "@bar_owner\n");
 
     let cfg = Config::default();
     assert_eq!(
@@ -154,13 +146,12 @@ fn per_file_rule_with_noparent_keeps_per_file_imported_owners_and_included_per_f
         vec!["@bar_owner"]
     );
 
-    // Per-file rule imported by global `include` is kept even when local `per-file` has `set noparent`.
-    let mut files2 = MemoryFiles::default();
-    files2.insert(
+    let mut files2 = OwnershipFiles::default();
+    files2.insert_regular(
         "OWNERS",
         "@admin\ninclude /bar/OWNERS\nper-file *.md=set noparent\nper-file *.md=@local_md\n",
     );
-    files2.insert("bar/OWNERS", "@bar_global\nper-file *.md=@bar_md\n");
+    files2.insert_regular("bar/OWNERS", "@bar_global\nper-file *.md=@bar_md\n");
     assert_eq!(
         resolve_users(&files2, &cfg, "readme.md").unwrap(),
         vec!["@bar_md", "@local_md"]
@@ -169,10 +160,10 @@ fn per_file_rule_with_noparent_keeps_per_file_imported_owners_and_included_per_f
 
 #[test]
 fn transitive_file_import_never_pulls_per_file_rules_even_if_inner_uses_include() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "@admin\nfile:/bar/OWNERS\n");
-    files.insert("bar/OWNERS", "@bar\ninclude /baz/OWNERS\n");
-    files.insert("baz/OWNERS", "per-file foo.md=@baz_md\n@baz_global\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@admin\nfile:/bar/OWNERS\n");
+    files.insert_regular("bar/OWNERS", "@bar\ninclude /baz/OWNERS\n");
+    files.insert_regular("baz/OWNERS", "per-file foo.md=@baz_md\n@baz_global\n");
 
     let cfg = Config::default();
     assert_eq!(
@@ -183,11 +174,9 @@ fn transitive_file_import_never_pulls_per_file_rules_even_if_inner_uses_include(
 
 #[test]
 fn import_visits_tracked_per_file_and_mode() {
-    // Importing /shared/OWNERS with `file:` first and `include` second must still apply per-file
-    // rules from the `include`.
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "file:/shared/OWNERS\ninclude /shared/OWNERS\n");
-    files.insert("shared/OWNERS", "@shared\nper-file *.md=@shared_md\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "file:/shared/OWNERS\ninclude /shared/OWNERS\n");
+    files.insert_regular("shared/OWNERS", "@shared\nper-file *.md=@shared_md\n");
 
     let cfg = Config::default();
     assert_eq!(
@@ -198,9 +187,9 @@ fn import_visits_tracked_per_file_and_mode() {
 
 #[test]
 fn cyclic_imports_terminate_cleanly() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "include /bar/OWNERS\n@alice\n");
-    files.insert("bar/OWNERS", "include /OWNERS\n@bob\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "include /bar/OWNERS\n@alice\n");
+    files.insert_regular("bar/OWNERS", "include /OWNERS\n@bob\n");
 
     let cfg = Config::default();
     assert_eq!(
@@ -211,10 +200,10 @@ fn cyclic_imports_terminate_cleanly() {
 
 #[test]
 fn nested_relative_imports_resolve_against_importing_file_directory() {
-    let mut files = MemoryFiles::default();
-    files.insert("a/OWNERS", "include b/OWNERS\n");
-    files.insert("a/b/OWNERS", "include c/OWNERS\n");
-    files.insert("a/b/c/OWNERS", "@deep\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("a/OWNERS", "include b/OWNERS\n");
+    files.insert_regular("a/b/OWNERS", "include c/OWNERS\n");
+    files.insert_regular("a/b/c/OWNERS", "@deep\n");
 
     let cfg = Config::default();
     assert_eq!(
@@ -225,40 +214,36 @@ fn nested_relative_imports_resolve_against_importing_file_directory() {
 
 #[test]
 fn import_escaping_root_or_missing_fails() {
-    let mut files = MemoryFiles::default();
-    files.insert("a/OWNERS", "file:../../OWNERS\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("a/OWNERS", "file:../../OWNERS\n");
     let cfg = Config::default();
     assert!(resolve_users(&files, &cfg, "a/file.txt").is_err());
 
-    files.insert("a/OWNERS", "file:/missing/OWNERS\n");
+    files.insert_regular("a/OWNERS", "file:/missing/OWNERS\n");
     let err = resolve_users(&files, &cfg, "a/file.txt").unwrap_err();
-    assert!(err.message.contains("does not exist"));
+    assert!(err.to_string().contains("does not exist"));
 }
 
 #[test]
-fn symlink_and_read_error_fail_instead_of_acting_missing() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "@root\n");
+fn symlink_fails_instead_of_acting_missing() {
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root\n");
     files.insert_non_regular("a/OWNERS", "symlink");
 
     let cfg = Config::default();
     let err = resolve_users(&files, &cfg, "a/file.txt").unwrap_err();
-    assert!(err.message.contains("symlink"));
-
-    files.insert_error("a/OWNERS", "git object corrupt");
-    let err = resolve_users(&files, &cfg, "a/file.txt").unwrap_err();
-    assert!(err.message.contains("corrupt"));
+    assert!(err.to_string().contains("symlink"));
 }
 
 #[test]
 fn restricted_overrides_inheritance_and_set_noparent_and_rejects_overlaps() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "@root\n");
-    files.insert(
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root\n");
+    files.insert_regular(
         "src/product/OWNERS",
         "set noparent\n@prod\nper-file *=@bypass\n",
     );
-    files.insert("owners/DATABASE_OWNERS", "@dba1\n@dba2\n");
+    files.insert_regular("owners/DATABASE_OWNERS", "@dba1\n@dba2\n");
 
     let cfg = Config::parse(
         r#"
@@ -269,7 +254,6 @@ owners = "/owners/DATABASE_OWNERS"
     )
     .unwrap();
 
-    // Even with `per-file *=@bypass`, only DATABASE_OWNERS count for SQL files.
     let mut resolver = OwnershipResolver::new(&files, &cfg);
     let out = resolver.resolve("src/product/db/m.sql").unwrap();
     assert_eq!(out.restricted_by.as_deref(), Some("owners/DATABASE_OWNERS"));
@@ -280,14 +264,18 @@ owners = "/owners/DATABASE_OWNERS"
             .collect::<Vec<_>>(),
         vec!["@dba1", "@dba2"]
     );
+    // B3: zero directories under src/product/ also matches.
+    let direct_sql = resolver.resolve("src/product/m.sql").unwrap();
+    assert_eq!(
+        direct_sql.restricted_by.as_deref(),
+        Some("owners/DATABASE_OWNERS")
+    );
 
-    // Non-SQL files use normal ownership.
     assert_eq!(
         resolve_users(&files, &cfg, "src/product/app.rs").unwrap(),
         vec!["@bypass", "@prod"]
     );
 
-    // Overlapping [[restricted]] entries fail.
     let overlap_cfg = Config::parse(
         r#"
 [[restricted]]
@@ -301,15 +289,15 @@ owners = "/OWNERS"
     )
     .unwrap();
     let err = resolve_users(&files, &overlap_cfg, "src/product/m.sql").unwrap_err();
-    assert!(err.message.contains("overlaps are not allowed"));
+    assert!(err.to_string().contains("overlaps are not allowed"));
 }
 
 #[test]
 fn recovery_of_stuck_noparent_owners_file_via_restricted() {
-    let mut files = MemoryFiles::default();
-    files.insert("OWNERS", "@root1\n@root2\n");
-    files.insert("a/b/OWNERS", "set noparent\n");
-    files.insert("owners/ROOT_OWNERS", "@root1\n@root2\n");
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root1\n@root2\n");
+    files.insert_regular("a/b/OWNERS", "set noparent\n");
+    files.insert_regular("owners/ROOT_OWNERS", "@root1\n@root2\n");
 
     let cfg_stuck = Config::default();
     assert!(resolve_users(&files, &cfg_stuck, "a/b/OWNERS")

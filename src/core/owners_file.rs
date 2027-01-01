@@ -14,7 +14,7 @@
 //
 // Modified for codeowned (ported from Gerrit's FindOwnersCodeOwnerConfigParser).
 
-use std::fmt;
+use anyhow::{bail, Result};
 
 use crate::core::glob::Glob;
 
@@ -25,18 +25,6 @@ pub enum OwnerRef {
     Handle(String),
     Team { org: String, slug: String },
     Wildcard,
-}
-
-impl fmt::Display for OwnerRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Email(email) => write!(f, "{email}"),
-            Self::ShortEmail(local) => write!(f, "{local}@"),
-            Self::Handle(login) => write!(f, "@{login}"),
-            Self::Team { org, slug } => write!(f, "@{org}/{slug}"),
-            Self::Wildcard => write!(f, "*"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,351 +63,187 @@ pub struct OwnersFile {
     pub per_file: Vec<PerFileRule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError {
-    pub file: String,
-    pub line: usize,
-    pub message: String,
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}: {}", self.file, self.line, self.message)
-    }
-}
-
-impl std::error::Error for ParseError {}
-
 /// Parses a find-owners format `OWNERS` file. One invalid line fails the whole file.
-pub fn parse(file_path: &str, content: &str) -> Result<OwnersFile, ParseError> {
+pub fn parse(file: &str, content: &str) -> Result<OwnersFile> {
     let mut out = OwnersFile::default();
-    for (idx, raw_line) in split_lines(content).into_iter().enumerate() {
-        let line_num = idx + 1;
-        parse_line(file_path, line_num, raw_line, &mut out)?;
+    if content.is_empty() {
+        return Ok(out);
+    }
+    let norm = content.replace("\r\n", "\n");
+    let seps = [
+        '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+    ];
+    for (idx, raw) in norm.split(seps).enumerate() {
+        let line = idx + 1;
+        let code = raw.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if is_set_noparent(code) {
+            out.ignore_parent = true;
+        } else if let Some(rest) = strip_kw(code, "per-file") {
+            out.per_file.push(parse_per_file(file, line, raw, rest)?);
+        } else if let Some(imp) = parse_import(file, line, code)? {
+            out.imports.push(imp);
+        } else if let Some(owner) = parse_owner_ref(code) {
+            out.global_owners.push(GlobalOwner { owner, line });
+        } else {
+            bail!("{file}:{line}: invalid line: {}", raw.trim());
+        }
     }
     Ok(out)
 }
 
-/// Validates that an imported filename matches `OWNERS`, `<PREFIX>_OWNERS`, or `OWNERS_<suffix>`.
 pub fn is_valid_owners_filename(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    name == "OWNERS"
-        || (name.ends_with("_OWNERS") && name.len() > "_OWNERS".len())
-        || (name.starts_with("OWNERS_") && name.len() > "OWNERS_".len())
+    let n = path.rsplit('/').next().unwrap_or(path);
+    !matches!(n, "" | "." | "..")
+        && (n == "OWNERS"
+            || (n.ends_with("_OWNERS") && n.len() > 7)
+            || (n.starts_with("OWNERS_") && n.len() > 7))
 }
 
 /// Splits comma-separated globs on commas outside `{}` and `[]`, then trims spaces.
-pub fn split_globs(comma_separated_globs: &str) -> Vec<String> {
-    let mut globs = Vec::new();
-    let mut current = String::new();
-    let mut curly_depth = 0usize;
-    let mut square_depth = 0usize;
-
-    for ch in comma_separated_globs.chars() {
-        if ch == ',' && curly_depth == 0 && square_depth == 0 {
-            globs.push(current.trim().to_string());
-            current.clear();
+pub fn split_globs(s: &str) -> Vec<String> {
+    let (mut globs, mut cur, mut curly, mut square) = (Vec::new(), String::new(), 0usize, 0usize);
+    for ch in s.chars() {
+        if ch == ',' && curly == 0 && square == 0 {
+            globs.push(cur.trim().into());
+            cur.clear();
             continue;
         }
-        current.push(ch);
+        cur.push(ch);
         match ch {
-            '{' => curly_depth += 1,
-            '}' => curly_depth = curly_depth.saturating_sub(1),
-            '[' => square_depth += 1,
-            ']' => square_depth = square_depth.saturating_sub(1),
+            '{' => curly += 1,
+            '}' => curly = curly.saturating_sub(1),
+            '[' => square += 1,
+            ']' => square = square.saturating_sub(1),
             _ => {}
         }
     }
-
-    if !current.is_empty() || comma_separated_globs.ends_with(',') {
-        globs.push(current.trim().to_string());
+    if !cur.is_empty() || s.ends_with(',') {
+        globs.push(cur.trim().into());
     }
     globs
 }
 
-fn split_lines(content: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let bytes = content.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        // Match Unicode linebreaks (\R in Java): \r\n, \n, \r, \x0B, \x0C, U+0085, U+2028, U+2029.
-        let ch = content[i..].chars().next().unwrap();
-        let is_break = matches!(
-            ch,
-            '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-        );
-        if is_break {
-            lines.push(&content[start..i]);
-            i += ch.len_utf8();
-            if ch == '\r' && i < bytes.len() && bytes[i] == b'\n' {
-                i += 1;
-            }
-            start = i;
-        } else {
-            i += ch.len_utf8();
-        }
-    }
-    if start < content.len() {
-        lines.push(&content[start..]);
-    }
-    lines
-}
-
-fn parse_line(
-    file_path: &str,
-    line_num: usize,
-    raw_line: &str,
-    out: &mut OwnersFile,
-) -> Result<(), ParseError> {
-    let code = strip_comment(raw_line).trim();
-    if code.is_empty() {
-        return Ok(());
-    }
-
-    if is_set_noparent(code) {
-        out.ignore_parent = true;
-        return Ok(());
-    }
-
-    if let Some(rest) = strip_keyword(code, "per-file") {
-        let rule = parse_per_file(file_path, line_num, raw_line, rest)?;
-        out.per_file.push(rule);
-        return Ok(());
-    }
-
-    if let Some(import_ref) = parse_import(file_path, line_num, code)? {
-        out.imports.push(import_ref);
-        return Ok(());
-    }
-
-    if let Some(owner) = parse_owner_ref(code) {
-        out.global_owners.push(GlobalOwner {
-            owner,
-            line: line_num,
-        });
-        return Ok(());
-    }
-
-    Err(ParseError {
-        file: file_path.to_string(),
-        line: line_num,
-        message: format!("invalid line: {}", raw_line.trim()),
-    })
-}
-
-fn parse_per_file(
-    file_path: &str,
-    line_num: usize,
-    raw_line: &str,
-    rest: &str,
-) -> Result<PerFileRule, ParseError> {
-    let err = |msg: String| ParseError {
-        file: file_path.to_string(),
-        line: line_num,
-        message: msg,
+fn parse_per_file(file: &str, line: usize, raw: &str, rest: &str) -> Result<PerFileRule> {
+    let bad = || anyhow::anyhow!("{file}:{line}: invalid line: {}", raw.trim());
+    let (lhs, rhs) = rest.split_once('=').ok_or_else(bad)?;
+    let (lhs, rhs) = (lhs.trim(), rhs.trim());
+    let raw_globs = if lhs.is_empty() || rhs.is_empty() {
+        Vec::new()
+    } else {
+        split_globs(lhs)
     };
-
-    let Some((lhs, rhs)) = rest.split_once('=') else {
-        return Err(err(format!("invalid line: {}", raw_line.trim())));
-    };
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
-    if lhs.is_empty() || rhs.is_empty() {
-        return Err(err(format!("invalid line: {}", raw_line.trim())));
-    }
-
-    let raw_globs = split_globs(lhs);
     if raw_globs.is_empty() {
-        return Err(err(format!("invalid line: {}", raw_line.trim())));
+        return Err(bad());
     }
-
     let mut globs = Vec::with_capacity(raw_globs.len());
     for g in raw_globs {
         if g.is_empty() || g.chars().any(char::is_whitespace) || g.contains('=') {
-            return Err(err(format!("invalid line: {}", raw_line.trim())));
+            return Err(bad());
         }
-        let compiled = Glob::parse_find_owners(&g).map_err(|e| err(e.to_string()))?;
-        globs.push(compiled);
+        let pat = Glob::parse_find_owners(&g).map_err(|e| anyhow::anyhow!("{file}:{line}: {e}"))?;
+        globs.push(pat);
     }
-
-    if is_set_noparent(rhs) {
-        return Ok(PerFileRule {
-            globs,
-            ignore_parent: true,
-            owners: Vec::new(),
-            imports: Vec::new(),
-            line: line_num,
-        });
-    }
-
-    if strip_keyword(rhs, "include").is_some() {
-        return Err(err(format!(
-            "keyword 'include' is not supported for per-file imports: {}",
-            raw_line.trim()
-        )));
-    }
-
-    if let Some(import_ref) = parse_import(file_path, line_num, rhs)? {
-        return Ok(PerFileRule {
-            globs,
-            ignore_parent: false,
-            owners: Vec::new(),
-            imports: vec![import_ref],
-            line: line_num,
-        });
-    }
-
-    let mut owners = Vec::new();
-    for item in rhs.split(',') {
-        let token = item.trim();
-        let Some(owner) = parse_owner_ref(token) else {
-            return Err(err(format!("invalid line: {}", raw_line.trim())));
-        };
-        owners.push(owner);
-    }
-
-    Ok(PerFileRule {
+    let mut rule = PerFileRule {
         globs,
         ignore_parent: false,
-        owners,
+        owners: Vec::new(),
         imports: Vec::new(),
-        line: line_num,
-    })
+        line,
+    };
+    if is_set_noparent(rhs) {
+        rule.ignore_parent = true;
+    } else if strip_kw(rhs, "include").is_some() {
+        bail!(
+            "{file}:{line}: 'include' not supported for per-file imports: {}",
+            raw.trim()
+        );
+    } else if let Some(imp) = parse_import(file, line, rhs)? {
+        rule.imports.push(imp);
+    } else {
+        for s in rhs.split(',') {
+            rule.owners.push(parse_owner_ref(s.trim()).ok_or_else(bad)?);
+        }
+    }
+    Ok(rule)
 }
 
-fn parse_import(
-    file_path: &str,
-    line_num: usize,
-    code: &str,
-) -> Result<Option<ImportRef>, ParseError> {
-    let (mode, raw_target) = if let Some(rest) = code.strip_prefix("file:") {
+fn parse_import(file: &str, line: usize, code: &str) -> Result<Option<ImportRef>> {
+    let (mode, target) = if let Some(rest) = code.strip_prefix("file:") {
         (ImportMode::GlobalOnly, rest.trim())
-    } else if let Some(rest) = strip_keyword(code, "include") {
+    } else if let Some(rest) = strip_kw(code, "include") {
         (ImportMode::All, rest.trim())
     } else {
         return Ok(None);
     };
-
-    if raw_target.is_empty() || raw_target.chars().any(char::is_whitespace) {
-        return Err(ParseError {
-            file: file_path.to_string(),
-            line: line_num,
-            message: format!("invalid import line: {code}"),
-        });
+    if target.is_empty() || target.chars().any(char::is_whitespace) {
+        bail!("{file}:{line}: invalid import line: {code}");
     }
-
-    if raw_target.contains(':') {
-        return Err(ParseError {
-            file: file_path.to_string(),
-            line: line_num,
-            message: format!("cross-repository imports are not supported: {raw_target}"),
-        });
+    if target.contains(':') {
+        bail!("{file}:{line}: cross-repository imports are not supported: {target}");
     }
-
-    if !is_valid_owners_filename(raw_target) {
-        return Err(ParseError {
-            file: file_path.to_string(),
-            line: line_num,
-            message: format!(
-                "imported file must be named OWNERS, <PREFIX>_OWNERS, or OWNERS_<suffix>: {raw_target}"
-            ),
-        });
+    if !is_valid_owners_filename(target) {
+        bail!("{file}:{line}: imported file must be OWNERS, *_OWNERS, or OWNERS_*: {target}");
     }
-
     Ok(Some(ImportRef {
         mode,
-        path: raw_target.to_string(),
-        line: line_num,
+        path: target.into(),
+        line,
     }))
 }
 
-fn strip_comment(line: &str) -> &str {
-    match line.find('#') {
-        Some(idx) => &line[..idx],
-        None => line,
-    }
-}
-
-fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     let rest = s.strip_prefix(kw)?;
-    let first = rest.chars().next()?;
-    if first.is_whitespace() {
-        Some(rest.trim_start())
-    } else {
-        None
-    }
+    rest.chars()
+        .next()?
+        .is_whitespace()
+        .then(|| rest.trim_start())
 }
 
 fn is_set_noparent(s: &str) -> bool {
-    let Some(rest) = strip_keyword(s, "set") else {
-        return false;
-    };
-    rest.trim() == "noparent"
+    strip_kw(s, "set").is_some_and(|rest| rest.trim() == "noparent")
 }
 
 pub fn parse_owner_ref(token: &str) -> Option<OwnerRef> {
     if token == "*" {
         return Some(OwnerRef::Wildcard);
     }
-
     if let Some(rest) = token.strip_prefix('@') {
         if let Some((org, slug)) = rest.split_once('/') {
-            if slug.contains('/') || !is_github_org_or_user(org) || !is_github_team_slug(slug) {
-                return None;
-            }
-            return Some(OwnerRef::Team {
-                org: org.to_string(),
-                slug: slug.to_string(),
+            let ok = !slug.contains('/')
+                && is_gh(org)
+                && !slug.is_empty()
+                && slug
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            return ok.then(|| OwnerRef::Team {
+                org: org.to_ascii_lowercase(),
+                slug: slug.to_ascii_lowercase(),
             });
         }
         let base = rest.strip_suffix("[bot]").unwrap_or(rest);
-        if !is_github_org_or_user(base) {
-            return None;
-        }
-        return Some(OwnerRef::Handle(rest.to_string()));
+        return is_gh(base).then(|| OwnerRef::Handle(rest.to_ascii_lowercase()));
     }
-
     if let Some(local) = token.strip_suffix('@') {
-        if is_email_part(local) {
-            return Some(OwnerRef::ShortEmail(local.to_string()));
-        }
-        return None;
+        return is_email(local).then(|| OwnerRef::ShortEmail(local.to_ascii_lowercase()));
     }
-
-    if let Some((local, domain)) = token.split_once('@') {
-        if is_email_part(local) && is_email_part(domain) {
-            return Some(OwnerRef::Email(token.to_string()));
-        }
-        return None;
-    }
-
-    None
+    let (local, domain) = token.split_once('@')?;
+    (is_email(local) && is_email(domain)).then(|| OwnerRef::Email(token.to_ascii_lowercase()))
 }
 
-fn is_email_part(s: &str) -> bool {
+fn is_email(s: &str) -> bool {
     !s.is_empty()
         && !s
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '@' | ',' | '#'))
 }
 
-fn is_github_org_or_user(s: &str) -> bool {
+fn is_gh(s: &str) -> bool {
     !s.is_empty()
-        && !s.starts_with('-')
-        && !s.ends_with('-')
-        && !s.starts_with('_')
-        && !s.ends_with('_')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-fn is_github_team_slug(s: &str) -> bool {
-    !s.is_empty()
+        && !s.starts_with(['-', '_'])
+        && !s.ends_with(['-', '_'])
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
