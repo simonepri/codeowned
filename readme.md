@@ -83,8 +83,8 @@ See [Format and configuration](docs/format.md) for the full syntax and all setti
 
 - The `OWNERS` files are read from the base branch, so changes to them only apply after they are merged.
 - Authors can approve their own changes to files they own, unless someone else pushed to the branch. Set `self_approval = false` to turn this off.
-- An approval stays valid after a rebase, or after a lower pull request in a stack is merged, if the pull request still makes the same change.
-- An approval doesn't cover files that are added to the pull request later.
+- An approval covers the files that were in the pull request when it was given, not files added later.
+- If the pull request later changes an approved file in a different way, restricted files need a new approval and other files don't. Set `reapprove_changed_files` to `"all"` or `"none"` to change this. A rebase, or merging a lower pull request in a stack, doesn't count as a different change.
 - An invalid line in an `OWNERS` file fails the check.
 
 ## Commands
