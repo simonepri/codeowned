@@ -47,6 +47,7 @@ default_domain = "example.com"      # expands bob@ to bob@example.com
 unowned = "allow"                   # "allow" (default) or "deny"
 self_approval = true                # author who owns a file satisfies it (default: true)
 request_reviews = "direct"          # "direct" (default), "all", or "none"
+reapprove_changed_files = "restricted"  # "restricted" (default), "all", or "none"
 trusted_pushers = ["my-bot[bot]"]   # bots that may push without disabling self-approval
 
 [[restricted]]
@@ -58,6 +59,26 @@ bob = "bob-gh"                      # maps email local-part (under default_domai
 ```
 
 Any email owner ref that cannot be mapped to a GitHub handle via `[identities]` is rejected by `codeowned lint` and `codeowned check`.
+
+### Changes after an approval
+
+An approval covers the files in the diff that the reviewer saw. `reapprove_changed_files` decides what happens when the pull request later makes a different change to one of those files:
+
+- `"restricted"` (default): files matching a `[[restricted]]` entry need a new approval. For other files the approval stays.
+- `"all"`: every changed file needs a new approval.
+- `"none"`: approvals stay.
+
+Files where the pull request still makes the same change keep their approval in every case, also after a rebase or a merge from the base branch. "The same change" means the same added and removed lines with the same three lines around them. The comment names owners who approved an earlier version, and they are asked to review again.
+
+### Stacked pull requests
+
+When the lower pull request of a stack merges, GitHub points the upper one at a new base branch. Then:
+
+- Approvals of the upper pull request stay, as long as it still makes the same change.
+- Files of the lower pull request need no second approval once they are identical on the base branch.
+- Files the reviewer never saw, because the lower pull request did not merge or changed before it did, need an approval.
+
+If GitHub no longer knows what the earlier base branch contained, the approval doesn't count and the log says why.
 
 ### Restrictions
 

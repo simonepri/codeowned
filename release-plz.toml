@@ -1,5 +1,2 @@
 [workspace]
 changelog_update = false
-# GitHub freezes a release's assets the moment it is published, so the binaries job
-# attaches archives while the release is still a draft and publish-release publishes it.
-git_release_draft = true

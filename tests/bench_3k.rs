@@ -45,6 +45,7 @@ fn benchmark_3000_changed_files_under_one_second() {
         decision: ReviewDecision::Approved,
         has_write_access: true,
         files_at_commit: Some(changed.iter().cloned().collect::<BTreeSet<_>>()),
+        changed_since: BTreeSet::new(),
     }];
 
     let cfg = Config::default();

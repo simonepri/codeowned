@@ -18,6 +18,7 @@ use crate::core::glob::Glob;
 struct Settings {
     ignore: Vec<String>,
     allow_self_approval: bool,
+    disable_smart_dismissal: bool,
     unskippable_reviewers: Vec<String>,
 }
 
@@ -60,8 +61,13 @@ pub fn convert(repo_root: &Path, tracked: &[String]) -> Result<Migration> {
     }
     Ok(Migration {
         owners_toml: format!(
-            "unowned = \"allow\"\nself_approval = {}\n",
-            settings.allow_self_approval
+            "unowned = \"allow\"\nself_approval = {}\nreapprove_changed_files = {:?}\n",
+            settings.allow_self_approval,
+            if settings.disable_smart_dismissal {
+                "none"
+            } else {
+                "all"
+            }
         ),
         owners_files: build_tree(&folders, &ignored, tracked).render(),
         warnings,

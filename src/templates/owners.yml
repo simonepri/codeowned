@@ -20,4 +20,4 @@ jobs:
   owners:
     runs-on: ubuntu-latest
     steps:
-      - uses: simonepri/codeowned@v0.1.0
+      - uses: simonepri/codeowned@vVERSION

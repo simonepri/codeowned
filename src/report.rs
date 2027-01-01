@@ -62,6 +62,7 @@ pub fn format_verdict_comment(v: &Verdict, author: &str) -> String {
             &f.parent_approvers,
             f.author_approved,
             &f.change_requesters,
+            &f.outdated_approvers,
             f.wildcard_or_unowned_allowed,
         );
         map.entry(k).or_default().push(f.path.as_str());
@@ -140,11 +141,12 @@ type Key<'a> = (
     &'a BTreeSet<String>,
     bool,
     &'a BTreeSet<String>,
+    &'a BTreeSet<String>,
     bool,
 );
 
 fn push_row(out: &mut String, k: &Key<'_>, files: &[&str], author: &str, req: &BTreeSet<&str>) {
-    let (state, owners, approvers, p_app, author_ok, reqs, allow) = k;
+    let (state, owners, approvers, p_app, author_ok, reqs, outdated, allow) = k;
     let files_col = if files.len() == 1 {
         format!("`{}`", escape_code(files[0]))
     } else {
@@ -182,11 +184,16 @@ fn push_row(out: &mut String, k: &Key<'_>, files: &[&str], author: &str, req: &B
         }
         if !items.is_empty() {
             items.join(", ")
-        } else if reqs.is_empty() {
-            "None yet".into()
         } else {
-            let names: Vec<_> = reqs.iter().cloned().collect();
-            format!("None yet, changes requested by {}", names.join(", "))
+            let names = |set: &BTreeSet<String>| Vec::from_iter(set.iter().cloned()).join(", ");
+            let mut text = String::from("None yet");
+            if !reqs.is_empty() {
+                let _ = write!(text, ", changes requested by {}", names(reqs));
+            }
+            if !outdated.is_empty() {
+                let _ = write!(text, ", earlier version approved by {}", names(outdated));
+            }
+            text
         }
     };
     let _ = writeln!(

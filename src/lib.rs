@@ -6,8 +6,10 @@
 //! 2. [`core::config::Config`] and [`core::owners_file::parse`] parse configuration and syntax.
 //! 3. [`core::ownership::OwnershipResolver`] resolves effective grants and imports per path.
 //! 4. [`core::validate::inspect`] reports syntax, import, glob, empty-file, and `set noparent` issues.
-//! 5. [`core::verdict::evaluate`] and [`report::format_verdict_comment`] compute and render PR decisions.
+//! 5. [`approvals`] works out what each approval covers, including after a rebase or new base.
+//! 6. [`core::verdict::evaluate`] and [`report::format_verdict_comment`] compute and render PR decisions.
 
+pub mod approvals;
 pub mod commands;
 pub mod core;
 pub mod git;

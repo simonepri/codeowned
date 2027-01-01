@@ -9,13 +9,12 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde_json::Value;
 
+use crate::approvals::{build_review_inputs, find_reviewed_diffs, CurrentDiff, ReviewedDiff};
 use crate::core::config::{Config, ResolvedOwner};
 use crate::core::files::{is_ownership_path, OwnershipFiles};
 use crate::core::ownership::OwnershipResolver;
 use crate::core::validate;
-use crate::core::verdict::{
-    evaluate, EvaluateInput, OverallStatus, ReviewDecision, ReviewInput, Verdict,
-};
+use crate::core::verdict::{evaluate, EvaluateInput, OverallStatus, ReviewInput, Verdict};
 use crate::git::{remote_url, validate_git_arg, validate_sha, BareRepo};
 use crate::github::{GhReview, GitHubClient, PullRequest};
 use crate::report::{format_error_comment, format_verdict_comment, headline_text, COMMENT_MARKER};
@@ -82,7 +81,7 @@ struct ParallelLookups {
     team_members: BTreeMap<String, Vec<String>>,
     self_approval_allowed: bool,
     self_approval_note: Option<String>,
-    approval_merge_bases: Vec<(String, Option<String>)>,
+    reviewed_diffs: Vec<Option<ReviewedDiff>>,
 }
 
 /// Evaluates all open protected-base PRs sharing the target head commit and posts one status.
@@ -376,7 +375,11 @@ fn collect_facts(
 
     let bare = BareRepo::init(token)?;
     bare.fetch_commits(&remote, &[base_tip_sha, &pr_merge_base, &pr.head.sha])?;
-    let changed_files = bare.diff_tree(&pr_merge_base, &pr.head.sha)?;
+    let mut changed_files = bare.diff_tree(&pr_merge_base, &pr.head.sha)?;
+    // A file that is already identical on the base branch needs no approval. In a stacked PR
+    // these are the files of a lower PR that was squashed into the base branch.
+    let differs_from_base = BTreeSet::from_iter(bare.diff_tree(base_tip_sha, &pr.head.sha)?);
+    changed_files.retain(|path| differs_from_base.contains(path));
     let base_files = bare.load_from_commit(&remote, base_tip_sha)?;
     let base_config = parse_config(&base_files)?;
 
@@ -389,25 +392,31 @@ fn collect_facts(
         collect_head_noparent_teams(head_tree, &mut analysis.teams)?;
     }
 
-    let (approval_shas, reviewed_logins) = partition_reviews(&gh_reviews, &pr.head.sha);
-    let lookups = fetch_teams_activity_and_bases(
+    let current = CurrentDiff {
+        base_tip: base_tip_sha,
+        merge_base: &pr_merge_base,
+        head: &pr.head.sha,
+    };
+    let lookups = run_lookups(
         client,
         repo,
         pr,
-        base_tip_sha,
         &base_config,
         &analysis,
-        &approval_shas,
+        &current,
+        &gh_reviews,
     )?;
-
-    let commit_files = diff_approval_commits(
+    let reviews = build_review_inputs(
         &bare,
         &remote,
-        &pr.head.sha,
+        &current,
         &changed_files,
-        lookups.approval_merge_bases,
+        &write_access,
+        &gh_reviews,
+        &lookups.reviewed_diffs,
     );
-    let reviews = build_review_inputs(&gh_reviews, &write_access, &commit_files);
+    let reviewers = gh_reviews.iter().filter_map(|review| review.user.as_ref());
+    let reviewed_logins = reviewers.map(|user| user.login.clone()).collect();
 
     Ok(PullRequestFacts {
         changed_files,
@@ -504,35 +513,14 @@ fn collect_head_noparent_teams(
     Ok(())
 }
 
-fn partition_reviews<'a>(
-    reviews: &'a [GhReview],
-    head_sha: &str,
-) -> (BTreeSet<&'a str>, HashSet<String>) {
-    let mut approval_shas = BTreeSet::new();
-    let mut reviewed_logins = HashSet::new();
-    for review in reviews {
-        if let Some(user) = &review.user {
-            reviewed_logins.insert(user.login.clone());
-        }
-        if review.decision() == Some(ReviewDecision::Approved) {
-            if let Some(sha) = review.commit_id.as_deref() {
-                if sha != head_sha && validate_sha(sha).is_ok() {
-                    approval_shas.insert(sha);
-                }
-            }
-        }
-    }
-    (approval_shas, reviewed_logins)
-}
-
-fn fetch_teams_activity_and_bases(
+fn run_lookups(
     client: &GitHubClient,
     repo: &str,
     pr: &PullRequest,
-    base_tip_sha: &str,
     base_config: &Config,
     analysis: &BaseAnalysis,
-    approval_shas: &BTreeSet<&str>,
+    current: &CurrentDiff<'_>,
+    reviews: &[GhReview],
 ) -> Result<ParallelLookups> {
     thread::scope(|scope| {
         let team_handles: Vec<_> = analysis
@@ -565,20 +553,8 @@ fn fetch_teams_activity_and_bases(
             )
         });
 
-        let merge_base_handles: Vec<_> = approval_shas
-            .iter()
-            .map(|&sha| {
-                scope.spawn(move || {
-                    (
-                        sha.to_string(),
-                        client
-                            .compare_merge_base(repo, base_tip_sha, sha)
-                            .ok()
-                            .flatten(),
-                    )
-                })
-            })
-            .collect();
+        let reviewed_diffs_handle =
+            scope.spawn(|| find_reviewed_diffs(client, repo, pr, current, reviews));
 
         let mut team_members = BTreeMap::new();
         for handle in team_handles {
@@ -586,67 +562,14 @@ fn fetch_teams_activity_and_bases(
             team_members.insert(format!("{org}/{slug}"), members);
         }
         let (self_approval_allowed, self_approval_note) = activity_handle.join().unwrap()?;
-        let mut approval_merge_bases = Vec::new();
-        for handle in merge_base_handles {
-            approval_merge_bases.push(handle.join().unwrap());
-        }
+        let reviewed_diffs = reviewed_diffs_handle.join().unwrap()?;
         Ok(ParallelLookups {
             team_members,
             self_approval_allowed,
             self_approval_note,
-            approval_merge_bases,
+            reviewed_diffs,
         })
     })
-}
-
-fn diff_approval_commits(
-    bare: &BareRepo,
-    remote: &str,
-    head_sha: &str,
-    changed_files: &[String],
-    approval_merge_bases: Vec<(String, Option<String>)>,
-) -> HashMap<String, BTreeSet<String>> {
-    let head_set: BTreeSet<String> = changed_files.iter().cloned().collect();
-    let mut commit_files = HashMap::from([(head_sha.to_string(), head_set)]);
-    for (commit_sha, merge_base_opt) in approval_merge_bases {
-        let Some(merge_base) = merge_base_opt else {
-            continue;
-        };
-        if validate_sha(&merge_base).is_ok()
-            && bare
-                .fetch_commits(remote, &[&commit_sha, &merge_base])
-                .is_ok()
-        {
-            if let Ok(paths) = bare.diff_tree(&merge_base, &commit_sha) {
-                commit_files.insert(commit_sha, paths.into_iter().collect());
-            }
-        }
-    }
-    commit_files
-}
-
-fn build_review_inputs(
-    gh_reviews: &[GhReview],
-    write_access: &HashSet<String>,
-    commit_files: &HashMap<String, BTreeSet<String>>,
-) -> Vec<ReviewInput> {
-    let mut reviews = Vec::new();
-    for review in gh_reviews {
-        let (Some(decision), Some(user)) = (review.decision(), &review.user) else {
-            continue;
-        };
-        let files_at_commit = review
-            .commit_id
-            .as_ref()
-            .and_then(|sha| commit_files.get(sha).cloned());
-        reviews.push(ReviewInput {
-            reviewer: user.login.clone(),
-            decision,
-            has_write_access: write_access.contains(&user.login),
-            files_at_commit,
-        });
-    }
-    reviews
 }
 
 fn decide(facts: &PullRequestFacts, pr_author: &str) -> Result<Verdict> {
@@ -725,13 +648,17 @@ fn request_reviews(
     facts: &PullRequestFacts,
     verdict: &Verdict,
 ) -> Result<()> {
+    let must_reapprove = |login: &String| {
+        let mut files = verdict.files.iter();
+        files.any(|file| file.outdated_approvers.contains(login))
+    };
     let already_asked = |login: &String| {
         let requested = pr
             .requested_reviewers
             .iter()
             .any(|user| user.login == *login);
         // GitHub drops people from `requested_reviewers` once they review.
-        requested || facts.reviewed_logins.contains(login)
+        requested || (facts.reviewed_logins.contains(login) && !must_reapprove(login))
     };
     let users: Vec<String> = verdict
         .user_requests

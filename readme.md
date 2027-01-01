@@ -6,12 +6,12 @@ Ownership adds up from the root directory down, rather than picking a single win
 
 ## Commands
 
-| Command | Purpose |
-|---|---|
-| `codeowned check` | Evaluate PR approvals, post commit status, update comment, and request reviews from direct owners |
-| `codeowned who <path>` | Show who can approve a file and which rule grants it (`--json` supported) |
-| `codeowned lint` | Validate `owners.toml`, `OWNERS` syntax, imports, cycles, identities, and restrictions |
-| `codeowned init` | Create starter `owners.toml`, root `OWNERS`, and GitHub Actions workflows, or migrate with `--from codeowners` / `--from codeowners-plus` |
+| Command                | Purpose                                                                                                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `codeowned check`      | Evaluate PR approvals, post commit status, update comment, and request reviews from direct owners                                         |
+| `codeowned who <path>` | Show who can approve a file and which rule grants it (`--json` supported)                                                                 |
+| `codeowned lint`       | Validate `owners.toml`, `OWNERS` syntax, imports, cycles, identities, and restrictions                                                    |
+| `codeowned init`       | Create starter `owners.toml`, root `OWNERS`, and GitHub Actions workflows, or migrate with `--from codeowners` / `--from codeowners-plus` |
 
 ## Documentation
 

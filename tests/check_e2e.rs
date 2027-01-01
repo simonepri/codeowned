@@ -37,6 +37,10 @@ struct MockState {
     activity_responses: Vec<Option<Vec<Value>>>,
     write_collaborators: Vec<String>,
     teams: HashMap<String, Vec<String>>,
+    /// Events from the PR timeline where its base branch changed.
+    base_changes: Vec<Value>,
+    /// Push history of branches other than the PR's own, newest first.
+    branch_activity: HashMap<String, Vec<Value>>,
     comments: Vec<Value>,
     token_user: Option<String>,
     reject_comment_patch: bool,
@@ -282,7 +286,21 @@ fn route_request(
         return (200, Value::Array(arr), link);
     }
 
+    if method == "POST" && path == "/graphql" {
+        let timeline = json!({
+            "pageInfo": { "hasPreviousPage": false },
+            "nodes": st.base_changes,
+        });
+        let pr = json!({ "pullRequest": { "timelineItems": timeline } });
+        return (200, json!({ "data": { "repository": pr } }), None);
+    }
+
     if method == "GET" && path.ends_with("/activity") {
+        for (branch, events) in &st.branch_activity {
+            if full_path.contains(&format!("refs%2Fheads%2F{branch}&")) {
+                return (200, json!(events), None);
+            }
+        }
         let next = if st.activity_responses.len() > 1 {
             st.activity_responses.remove(0)
         } else {
@@ -677,6 +695,137 @@ fn activity_lag_retries_until_head_appears() {
     assert!(fs::read_to_string(&gh_out)
         .unwrap()
         .contains("verdict=approved"));
+}
+
+/// A stack of two PRs: `lower` changes `low.rs` and `shared.rs`, and `feature` builds on it by
+/// changing `up.rs` and `shared.rs`. @upper approved `feature` while it pointed at `lower`.
+struct Stack {
+    repo: TestRepo,
+    lower_sha: String,
+    approved_sha: String,
+}
+
+const SHARED: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n";
+
+impl Stack {
+    fn new() -> Self {
+        let repo = TestRepo::new();
+        repo.write("owners.toml", "reapprove_changed_files = \"all\"\n");
+        repo.write("OWNERS", "@upper\n");
+        repo.write("low.rs", "v1\n");
+        repo.write("shared.rs", SHARED);
+        repo.write("up.rs", SHARED);
+        repo.commit("base");
+
+        repo.checkout_new("lower");
+        repo.write("low.rs", "v2\n");
+        repo.write("shared.rs", &SHARED.replace("2\n3\n", "2\nlower\n3\n"));
+        let lower_sha = repo.commit("lower");
+
+        repo.checkout_new("feature");
+        repo.write("up.rs", &SHARED.replace("8\n", "eight\n"));
+        let shared = SHARED.replace("2\n3\n", "2\nlower\n3\n");
+        repo.write("shared.rs", &shared.replace("14\n", "fourteen\n"));
+        let approved_sha = repo.commit("upper");
+        Self {
+            repo,
+            lower_sha,
+            approved_sha,
+        }
+    }
+
+    /// Squashes `lower` into main.
+    fn merge_lower(&self) {
+        git(&self.repo.path, &["checkout", "main"]);
+        git(&self.repo.path, &["merge", "--squash", "lower"]);
+        self.repo.commit("squashed lower");
+    }
+
+    /// Runs the check after GitHub pointed `feature` at main, and returns the verdict and comment.
+    fn check(&self) -> (String, String) {
+        let main_sha = git(&self.repo.path, &["rev-parse", "main"]);
+        let head_sha = git(&self.repo.path, &["rev-parse", "feature"]);
+        let mut state = base_state(&main_sha, &head_sha, &["author", "upper"]);
+        state.reviews = vec![json!({
+            "user": { "login": "upper" }, "state": "APPROVED", "commit_id": self.approved_sha,
+            "submitted_at": "2026-01-02T00:00:00Z"
+        })];
+        state.base_changes = vec![json!({ "at": "2026-01-03T00:00:00Z", "oldBase": "lower" })];
+        let push = |at: &str, kind: &str, after: &str| json!({ "timestamp": at, "activity_type": kind, "after": after });
+        let deleted = "0000000000000000000000000000000000000000";
+        let history = vec![
+            push("2026-01-03T00:00:00Z", "branch_deletion", deleted),
+            push("2026-01-01T00:00:00Z", "branch_creation", &self.lower_sha),
+        ];
+        state.branch_activity.insert("lower".into(), history);
+        let mock = MockGitHub::start(&self.repo.path, state);
+        let out_dir = TempDir::new().unwrap();
+        let gh_out = out_dir.path().join("out");
+        let run = run_check(&self.repo, &mock.base_url, 42, &gh_out);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let st = mock.state.lock().unwrap();
+        let comment = st.comments[0]["body"].as_str().unwrap().to_string();
+        (fs::read_to_string(&gh_out).unwrap(), comment)
+    }
+}
+
+#[test]
+fn stacked_pr_keeps_its_approval_when_the_lower_pr_is_squashed() {
+    let stack = Stack::new();
+    stack.merge_lower();
+    let (verdict, comment) = stack.check();
+    assert!(verdict.contains("verdict=approved"), "{comment}");
+    assert!(!comment.contains("low.rs"), "{comment}");
+}
+
+#[test]
+fn stacked_pr_keeps_its_approval_after_a_rebase_that_makes_the_same_change() {
+    let stack = Stack::new();
+    stack.merge_lower();
+    // Someone else changes another part of a file that the upper PR also changes.
+    stack
+        .repo
+        .write("up.rs", &SHARED.replace("1\n2\n", "zero\n1\n2\n"));
+    stack.repo.commit("unrelated");
+    let args = ["rebase", "--onto", "main", "lower", "feature"];
+    git(&stack.repo.path, &args);
+    let (verdict, comment) = stack.check();
+    assert!(verdict.contains("verdict=approved"), "{comment}");
+}
+
+#[test]
+fn stacked_pr_needs_a_new_approval_when_the_rebase_changes_what_it_does() {
+    let stack = Stack::new();
+    stack.merge_lower();
+    let args = ["rebase", "--onto", "main", "lower", "feature"];
+    git(&stack.repo.path, &args);
+    let up = SHARED.replace("8\n", "something else\n");
+    stack.repo.write("up.rs", &up);
+    stack.repo.commit("edit");
+    let (verdict, comment) = stack.check();
+    assert!(verdict.contains("verdict=waiting"), "{comment}");
+    assert!(comment.contains("1 of 2 files"), "{comment}");
+    assert!(comment.contains("`up.rs` | @upper | None yet, earlier version approved by upper"));
+}
+
+#[test]
+fn new_base_branch_does_not_extend_an_approval_to_changes_the_reviewer_never_saw() {
+    // `lower` was not merged, so its changes are now part of the upper PR.
+    let (verdict, comment) = Stack::new().check();
+    assert!(verdict.contains("verdict=waiting"), "{comment}");
+    assert!(comment.contains("2 of 3 files"), "{comment}");
+    assert!(
+        comment.contains("`low.rs` | @upper | None yet |"),
+        "{comment}"
+    );
+    assert!(
+        comment.contains("`shared.rs` | @upper | None yet, earlier"),
+        "{comment}"
+    );
 }
 
 #[test]

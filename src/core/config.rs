@@ -27,6 +27,16 @@ pub enum RequestReviews {
     None,
 }
 
+/// Which files need a new approval when they change after being approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReapproveChangedFiles {
+    #[default]
+    Restricted,
+    All,
+    None,
+}
+
 /// Root-anchored glob pattern used in `[[restricted]]` rules.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -67,6 +77,7 @@ pub struct Config {
     pub unowned: UnownedPolicy,
     pub self_approval: bool,
     pub request_reviews: RequestReviews,
+    pub reapprove_changed_files: ReapproveChangedFiles,
     pub trusted_pushers: Vec<String>,
     pub restricted: Vec<RestrictedRule>,
     pub identities: BTreeMap<String, String>,
@@ -79,6 +90,7 @@ impl Default for Config {
             unowned: UnownedPolicy::Allow,
             self_approval: true,
             request_reviews: RequestReviews::Direct,
+            reapprove_changed_files: ReapproveChangedFiles::Restricted,
             trusted_pushers: Vec::new(),
             restricted: Vec::new(),
             identities: BTreeMap::new(),

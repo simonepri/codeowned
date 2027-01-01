@@ -73,6 +73,14 @@ pub struct GhReview {
     pub user: Option<GhUser>,
     pub state: String,
     pub commit_id: Option<String>,
+    pub submitted_at: Option<String>,
+}
+
+/// The moment a PR got a new base branch. Times are in UTC and compare as text.
+#[derive(Debug)]
+pub struct BaseChange {
+    pub at: String,
+    pub previous: String,
 }
 
 impl GhReview {
@@ -166,6 +174,60 @@ impl GitHubClient {
 
     pub fn list_reviews(&self, repo: &str, pr_number: u64) -> Result<Vec<GhReview>> {
         self.get_all(&format!("/repos/{repo}/pulls/{pr_number}/reviews"))
+    }
+
+    /// Lists when the PR got a new base branch, oldest first.
+    pub fn list_base_changes(&self, repo: &str, pr_number: u64) -> Result<Vec<BaseChange>> {
+        let (owner, name) = repo.split_once('/').context("invalid repository name")?;
+        let payload = json!({
+            "query": include_str!("base_changes.graphql"),
+            "variables": { "owner": owner, "name": name, "number": pr_number },
+        });
+        let (status, _, body) = self.http("POST", "/graphql", Some(&payload.to_string()))?;
+        check_status(status, &body, "base branch changes")?;
+        let response: Value = serde_json::from_str(&body)?;
+        let timeline = &response["data"]["repository"]["pullRequest"]["timelineItems"];
+        let events = timeline["nodes"]
+            .as_array()
+            .with_context(|| format!("could not read base branch changes: {body}"))?;
+        if timeline["pageInfo"]["hasPreviousPage"] != false {
+            bail!("the pull request changed its base branch too many times");
+        }
+        let changes = events.iter().map(|event| {
+            let text = |key: &str| event[key].as_str().map(str::to_string);
+            Some(BaseChange {
+                at: text("at")?,
+                previous: text("previousRefName").or_else(|| text("oldBase"))?,
+            })
+        });
+        changes
+            .collect::<Option<_>>()
+            .with_context(|| format!("unexpected base branch change: {body}"))
+    }
+
+    /// Returns the commit `branch` pointed to just before `time`, even if it was deleted since.
+    pub fn branch_commit_before(
+        &self,
+        repo: &str,
+        branch: &str,
+        time: &str,
+    ) -> Result<Option<String>> {
+        let full_ref = pct_encode(&format!("refs/heads/{branch}"));
+        let mut next = Some(format!(
+            "/repos/{repo}/activity?ref={full_ref}&per_page=100"
+        ));
+        while let Some(url) = next {
+            let (status, link, body) = self.http("GET", &url, None)?;
+            check_status(status, &body, "activity")?;
+            // Newest first.
+            for event in serde_json::from_str::<Vec<Value>>(&body)? {
+                if event["timestamp"].as_str().is_some_and(|at| at < time) {
+                    return Ok(event["after"].as_str().map(str::to_string));
+                }
+            }
+            next = link;
+        }
+        Ok(None)
     }
 
     pub fn list_write_collaborators(&self, repo: &str) -> Result<HashSet<String>> {
@@ -341,7 +403,10 @@ impl GitHubClient {
         target: &str,
         body: Option<&str>,
     ) -> Result<(u16, Option<String>, String)> {
-        let url = if target.starts_with('/') {
+        let url = if target == "/graphql" {
+            // GitHub Enterprise Server serves REST under /api/v3 and GraphQL under /api/graphql.
+            format!("{}{target}", self.api_url.trim_end_matches("/v3"))
+        } else if target.starts_with('/') {
             format!("{}{target}", self.api_url)
         } else {
             self.validate_link_url(target)?;

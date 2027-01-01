@@ -113,7 +113,7 @@ jobs:
     name: Publish release
     runs-on: ubuntu-latest
     needs: [binaries, release-pr]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && !github.event.repository.private
     permissions:
       contents: write
     steps:
@@ -125,7 +125,9 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Fill action.yml checksums and publish if version is unreleased
+      # The tag points to a commit that only adds the checksums to action.yml. It is never
+      # pushed to main, which is protected.
+      - name: Publish this version unless it is already released
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -134,46 +136,28 @@ jobs:
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           TAG="v${VERSION}"
 
-          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
-            SHA_X86_LINUX=$(cat artifacts/codeowned-x86_64-unknown-linux-gnu.tar.gz.sha256)
-            SHA_ARM_LINUX=$(cat artifacts/codeowned-aarch64-unknown-linux-gnu.tar.gz.sha256)
-            SHA_X86_MACOS=$(cat artifacts/codeowned-x86_64-apple-darwin.tar.gz.sha256)
-            SHA_ARM_MACOS=$(cat artifacts/codeowned-aarch64-apple-darwin.tar.gz.sha256)
-
-            sed -i "s|RELEASE_VERSION: \".*\"|RELEASE_VERSION: \"${TAG}\"|" action.yml
-            sed -i "s|SHA256_X86_64_LINUX: \".*\"|SHA256_X86_64_LINUX: \"${SHA_X86_LINUX}\"|" action.yml
-            sed -i "s|SHA256_AARCH64_LINUX: \".*\"|SHA256_AARCH64_LINUX: \"${SHA_ARM_LINUX}\"|" action.yml
-            sed -i "s|SHA256_X86_64_MACOS: \".*\"|SHA256_X86_64_MACOS: \"${SHA_X86_MACOS}\"|" action.yml
-            sed -i "s|SHA256_AARCH64_MACOS: \".*\"|SHA256_AARCH64_MACOS: \"${SHA_ARM_MACOS}\"|" action.yml
-
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add action.yml
-            git commit -m "chore: set release checksums for ${TAG}"
-            git tag "${TAG}"
-            git push origin HEAD:main "${TAG}"
-          fi
-
-          IS_DRAFT=$(gh release view "${TAG}" --json isDraft -q .isDraft 2>/dev/null || echo "missing")
-          if [ "${IS_DRAFT}" = "false" ] && curl -fsSL "https://crates.io/api/v1/crates/codeowned/${VERSION}" >/dev/null 2>&1; then
-            echo "Release ${TAG} and crate ${VERSION} already published; skipping."
+          if [ "$(gh release view "${TAG}" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
+            echo "${TAG} is already released."
             exit 0
           fi
-
-          if [ "${IS_DRAFT}" = "missing" ]; then
-            gh release create "${TAG}" \
-              artifacts/codeowned-*.tar.gz \
-              artifacts/codeowned-*.tar.gz.sha256 \
-              --draft --title "${TAG}" --generate-notes
-          elif [ "${IS_DRAFT}" = "true" ]; then
-            gh release upload "${TAG}" \
-              artifacts/codeowned-*.tar.gz \
-              artifacts/codeowned-*.tar.gz.sha256 \
-              --clobber
-          fi
-
-          if ! curl -fsSL "https://crates.io/api/v1/crates/codeowned/${VERSION}" >/dev/null 2>&1; then
+          if ! curl -fsSL -A codeowned-ci "https://crates.io/api/v1/crates/codeowned/${VERSION}" >/dev/null 2>&1; then
             cargo publish --locked
           fi
 
-          gh release edit "${TAG}" --draft=false
+          fill() { sed -i "s|$1: \"\"|$1: \"$2\"|" action.yml; }
+          sha() { cat "artifacts/codeowned-$1.tar.gz.sha256"; }
+          fill RELEASE_VERSION "${TAG}"
+          fill SHA256_X86_64_LINUX "$(sha x86_64-unknown-linux-gnu)"
+          fill SHA256_AARCH64_LINUX "$(sha aarch64-unknown-linux-gnu)"
+          fill SHA256_X86_64_MACOS "$(sha x86_64-apple-darwin)"
+          fill SHA256_AARCH64_MACOS "$(sha aarch64-apple-darwin)"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: set release checksums for ${TAG}" action.yml
+          # An earlier attempt may have left a tag or a draft behind, with other checksums.
+          gh release delete "${TAG}" --yes 2>/dev/null || true
+          git tag --force "${TAG}"
+          git push --force origin "refs/tags/${TAG}"
+          gh release create "${TAG}" artifacts/codeowned-* \
+            --verify-tag --title "${TAG}" --generate-notes

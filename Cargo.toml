@@ -24,3 +24,7 @@ ureq = { version = "3", features = ["json"] }
 assert_cmd = "2"
 insta = { version = "1", features = ["yaml"] }
 yare = "3"
+
+[profile.release]
+strip = true
+lto = "thin"

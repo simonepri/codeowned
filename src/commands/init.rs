@@ -72,6 +72,8 @@ fn init_fresh(repo_root: &Path, force: bool) -> Result<ExitCode> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Generated workflows use the action of the same release as this binary.
+        let content = content.replace("@vVERSION", concat!("@v", env!("CARGO_PKG_VERSION")));
         fs::write(&path, content)?;
         println!("created {rel}");
     }

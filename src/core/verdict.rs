@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Result;
 
-use crate::core::config::{Config, RequestReviews, ResolvedOwner, UnownedPolicy};
+use crate::core::config::{
+    Config, ReapproveChangedFiles, RequestReviews, ResolvedOwner, UnownedPolicy,
+};
 use crate::core::files::OwnershipFiles;
 use crate::core::ownership::{FileOwnership, OwnershipResolver};
 use crate::core::validate::{self, ValidationReport};
@@ -22,7 +24,10 @@ pub struct ReviewInput {
     pub reviewer: String,
     pub decision: ReviewDecision,
     pub has_write_access: bool,
+    /// Files the PR changed when it was reviewed, if known.
     pub files_at_commit: Option<BTreeSet<String>>,
+    /// Files where the PR makes a different change now than the one reviewed.
+    pub changed_since: BTreeSet<String>,
 }
 
 /// Per-file approval state ordered from blocking to fully approved.
@@ -58,6 +63,8 @@ pub struct FileDecision {
     pub parent_approvers: BTreeSet<String>,
     pub author_approved: bool,
     pub change_requesters: BTreeSet<String>,
+    /// Owners whose approval no longer counts because the file changed afterwards.
+    pub outdated_approvers: BTreeSet<String>,
     pub wildcard_or_unowned_allowed: bool,
 }
 
@@ -233,6 +240,7 @@ fn evaluate_file(
         parent_approvers: BTreeSet::new(),
         author_approved: false,
         change_requesters: BTreeSet::new(),
+        outdated_approvers: BTreeSet::new(),
         wildcard_or_unowned_allowed: false,
     };
     if ownership.has_wildcard() || !ownership.is_covered() {
@@ -249,7 +257,18 @@ fn evaluate_file(
     decision.direct_owners = direct_owners;
     decision.parent_owners = parent_owners;
 
-    record_reviewer_votes(path, input.team_members, latest_reviews, &mut decision);
+    let needs_reapproval = match input.config.reapprove_changed_files {
+        ReapproveChangedFiles::All => true,
+        ReapproveChangedFiles::Restricted => ownership.restricted_by.is_some(),
+        ReapproveChangedFiles::None => false,
+    };
+    record_reviewer_votes(
+        path,
+        needs_reapproval,
+        input.team_members,
+        latest_reviews,
+        &mut decision,
+    );
 
     let author_can_approve = input.self_approval_allowed && author_is_owner;
     decision.state = if !decision.direct_approvers.is_empty() {
@@ -331,6 +350,7 @@ fn collect_file_owners(
 
 fn record_reviewer_votes(
     path: &str,
+    needs_reapproval: bool,
     team_members: &BTreeMap<String, Vec<String>>,
     latest_reviews: &BTreeMap<&str, &ReviewInput>,
     decision: &mut FileDecision,
@@ -358,7 +378,11 @@ fn record_reviewer_votes(
                             .as_ref()
                             .is_some_and(|files| files.contains(path)) =>
                     {
-                        approvers.insert(login.clone());
+                        if needs_reapproval && review.changed_since.contains(path) {
+                            decision.outdated_approvers.insert(login.clone());
+                        } else {
+                            approvers.insert(login.clone());
+                        }
                     }
                     ReviewDecision::ChangesRequested => {
                         decision.change_requesters.insert(login.clone());

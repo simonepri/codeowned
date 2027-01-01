@@ -30,6 +30,7 @@ fn direct_parent_and_author_ownership_states() {
         decision: ReviewDecision::Approved,
         has_write_access: true,
         files_at_commit: files_set(&["src/billing/a.rs", "src/billing/b.rs"]),
+        changed_since: BTreeSet::new(),
     }];
     let v = evaluate(EvaluateInput {
         config: &cfg,
@@ -59,6 +60,7 @@ fn direct_parent_and_author_ownership_states() {
                 "src/billing/b.rs",
                 "src/search/c.rs",
             ]),
+            changed_since: BTreeSet::new(),
         },
     ];
     let v2 = evaluate(EvaluateInput {
@@ -92,12 +94,14 @@ fn review_decision_edge_cases_latest_wins_and_comment_does_not_cancel() {
             decision: ReviewDecision::Approved,
             has_write_access: true,
             files_at_commit: files_set(&["a.rs"]),
+            changed_since: BTreeSet::new(),
         },
         ReviewInput {
             reviewer: "alice".into(),
             decision: ReviewDecision::Commented,
             has_write_access: true,
             files_at_commit: files_set(&["a.rs"]),
+            changed_since: BTreeSet::new(),
         },
     ];
     let v = evaluate(EvaluateInput {
@@ -120,6 +124,7 @@ fn review_decision_edge_cases_latest_wins_and_comment_does_not_cancel() {
         decision: ReviewDecision::ChangesRequested,
         has_write_access: true,
         files_at_commit: files_set(&["a.rs"]),
+        changed_since: BTreeSet::new(),
     });
     let v_cr = evaluate(EvaluateInput {
         config: &cfg,
@@ -142,6 +147,7 @@ fn review_decision_edge_cases_latest_wins_and_comment_does_not_cancel() {
         decision: ReviewDecision::Dismissed,
         has_write_access: true,
         files_at_commit: files_set(&["a.rs"]),
+        changed_since: BTreeSet::new(),
     });
     let v_dis = evaluate(EvaluateInput {
         config: &cfg,
@@ -172,6 +178,7 @@ fn files_added_after_approval_and_lost_write_access_do_not_count() {
         decision: ReviewDecision::Approved,
         has_write_access: true,
         files_at_commit: files_set(&["a.rs"]),
+        changed_since: BTreeSet::new(),
     }];
     let access_set = access(&["alice", "bob", "author"]);
     let v = evaluate(EvaluateInput {
@@ -195,6 +202,7 @@ fn files_added_after_approval_and_lost_write_access_do_not_count() {
         decision: ReviewDecision::Approved,
         has_write_access: false,
         files_at_commit: files_set(&["a.rs", "b.rs"]),
+        changed_since: BTreeSet::new(),
     }];
     let v_lost = evaluate(EvaluateInput {
         config: &cfg,
@@ -398,6 +406,7 @@ fn team_member_without_write_access_cannot_approve_or_be_requested() {
         decision: ReviewDecision::Approved,
         has_write_access: false,
         files_at_commit: files_set(&["a.rs"]),
+        changed_since: BTreeSet::new(),
     }];
     let v = evaluate(EvaluateInput {
         config: &cfg,
@@ -492,4 +501,52 @@ fn set_noparent_without_owners_waits_instead_of_counting_as_unowned() {
     files.insert_regular("sub/OWNERS", "set noparent\n");
     let status = status_without_approvals(&files, "", "sub/a.rs");
     assert_eq!(status, OverallStatus::Waiting);
+}
+
+#[test]
+fn approval_of_an_earlier_version_counts_depending_on_config() {
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@alice\n");
+    files.insert_regular("DB_OWNERS", "@alice\n");
+    let changed = ["a.rs".to_string(), "a.sql".into(), "b.sql".into()];
+    let review = ReviewInput {
+        reviewer: "alice".into(),
+        decision: ReviewDecision::Approved,
+        has_write_access: true,
+        files_at_commit: files_set(&["a.rs", "a.sql", "b.sql"]),
+        changed_since: BTreeSet::from(["a.rs".into(), "a.sql".into()]),
+    };
+    let outdated = |setting: &str| {
+        let config =
+            format!("{setting}\n[[restricted]]\nfiles = [\"**/*.sql\"]\nowners = \"DB_OWNERS\"");
+        let verdict = evaluate(EvaluateInput {
+            config: &Config::parse(&config).unwrap(),
+            files: &files,
+            changed_files: &changed,
+            pr_author: "author",
+            self_approval_allowed: false,
+            self_approval_note: None,
+            reviews: std::slice::from_ref(&review),
+            team_members: &BTreeMap::new(),
+            write_access: &access(&["alice", "author"]),
+        })
+        .unwrap();
+        let waiting = verdict.files.into_iter().filter(|f| !f.state.is_passing());
+        waiting
+            .map(|f| {
+                assert!(f.outdated_approvers.contains("alice"));
+                f.path
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outdated(""), ["a.sql"]);
+    assert_eq!(
+        outdated("reapprove_changed_files = \"restricted\""),
+        ["a.sql"]
+    );
+    assert_eq!(
+        outdated("reapprove_changed_files = \"all\""),
+        ["a.rs", "a.sql"]
+    );
+    assert!(outdated("reapprove_changed_files = \"none\"").is_empty());
 }

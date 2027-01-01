@@ -13,6 +13,7 @@ fn make_file(path: &str, state: FileState) -> FileDecision {
         parent_approvers: BTreeSet::new(),
         author_approved: false,
         change_requesters: BTreeSet::new(),
+        outdated_approvers: BTreeSet::new(),
         wildcard_or_unowned_allowed: false,
     }
 }
@@ -187,4 +188,22 @@ fn snapshot_error_comment_uses_code_span_escaping() {
 
     `src/'evil'/OWNERS:1: bad \| <!-- injected --> line2`
     ");
+}
+
+#[test]
+fn row_names_owners_who_approved_an_earlier_version() {
+    let mut file = make_file("db/a.sql", FileState::NeedsApproval);
+    file.direct_owners = users(&["alice"]);
+    file.outdated_approvers = set(&["alice"]);
+    let verdict = Verdict {
+        status: OverallStatus::Waiting,
+        files: vec![file],
+        user_requests: set(&["alice"]),
+        team_requests: BTreeSet::new(),
+        warnings: vec![],
+        self_approval_note: None,
+    };
+    let comment = format_verdict_comment(&verdict, "author");
+    let row = "| \u{23f3} | `db/a.sql` | @alice | None yet, earlier version approved by alice |";
+    assert!(comment.contains(row), "{comment}");
 }

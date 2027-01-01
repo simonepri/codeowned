@@ -149,17 +149,67 @@ impl BareRepo {
         if base_sha.eq_ignore_ascii_case(head_sha) {
             return Ok(Vec::new());
         }
-        let args = ["diff-tree", "-r", "-z", "--no-renames", base_sha, head_sha];
-        let output = self.run_local(&args)?;
-        let mut paths = BTreeSet::new();
-        let mut fields = output.split(|&byte| byte == 0);
-        while let Some(meta) = fields.next() {
-            if meta.starts_with(b":") {
-                let path = fields.next().context("truncated git diff-tree record")?;
-                paths.insert(std::str::from_utf8(path)?.to_string());
-            }
+        let changes = self.raw_diff(base_sha, head_sha, &[])?;
+        Ok(changes.into_iter().map(|change| change.path).collect())
+    }
+
+    /// Returns what changed in each of `paths`, in a form that ignores where in the file it is.
+    /// Two equal patches make the same change to the same surrounding lines.
+    pub fn file_patches(
+        &self,
+        remote: &str,
+        from: &str,
+        to: &str,
+        paths: &[String],
+    ) -> Result<HashMap<String, Vec<u8>>> {
+        let changes = self.raw_diff(from, to, paths)?;
+        if changes.is_empty() {
+            return Ok(HashMap::new());
         }
-        Ok(paths.into_iter().collect())
+        self.fetch_missing_blobs(remote, changes.iter().flat_map(|change| &change.blobs))?;
+        let mut args = vec!["diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff"];
+        args.extend([
+            "--no-textconv",
+            "--no-color",
+            "--full-index",
+            from,
+            to,
+            "--",
+        ]);
+        args.extend(paths.iter().map(String::as_str));
+        let patches = split_patches(&self.run_local(&args)?);
+        // A file that turns into a symlink gives two patches.
+        if patches.len() != changes.len() {
+            bail!("unexpected number of patches from git diff-tree");
+        }
+        let names = changes.into_iter().map(|change| change.path);
+        Ok(names.zip(patches).collect())
+    }
+
+    fn raw_diff(&self, from: &str, to: &str, paths: &[String]) -> Result<Vec<RawChange>> {
+        let mut args = vec!["diff-tree", "-r", "-z", "--no-renames", from, to, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let output = self.run_local(&args)?;
+        let mut changes = Vec::new();
+        let mut fields = output.split(|&byte| byte == 0);
+        while let Some(meta) = fields.next().filter(|meta| !meta.is_empty()) {
+            let path = fields.next().context("truncated git diff-tree record")?;
+            let meta: Vec<&str> = std::str::from_utf8(meta)?.split(' ').collect();
+            let &[old_mode, new_mode, old, new, _] = meta.as_slice() else {
+                bail!("unexpected git diff-tree record: {meta:?}");
+            };
+            let is_blob = |(mode, _): &(&str, &str)| !matches!(*mode, "000000" | "160000");
+            let sides = [(old_mode.trim_start_matches(':'), old), (new_mode, new)];
+            changes.push(RawChange {
+                path: std::str::from_utf8(path)?.into(),
+                blobs: sides
+                    .into_iter()
+                    .filter(is_blob)
+                    .map(|(_, oid)| oid.into())
+                    .collect(),
+            });
+        }
+        Ok(changes)
     }
 
     /// Loads all ownership files at `commit_sha` via `ls-tree` + batch fetch/read.
@@ -172,19 +222,7 @@ impl BareRepo {
             return Ok(files);
         }
 
-        let unique_oids: BTreeSet<&str> = blobs.iter().map(|(_, oid)| oid.as_str()).collect();
-        let oid_input = format_oid_lines(unique_oids.iter().copied());
-        let missing_input = self.find_missing_oid_lines(&oid_input)?;
-        if !missing_input.is_empty() {
-            let args = ["fetch", "--no-tags", "--depth=1", "--stdin", remote];
-            run_git(
-                &self.path,
-                &args,
-                Some(&missing_input),
-                self.auth_for(remote),
-            )?;
-        }
-
+        let oid_input = self.fetch_missing_blobs(remote, blobs.iter().map(|(_, oid)| oid))?;
         let batch_out = self.run_stdin(&["cat-file", "--batch"], &oid_input)?;
         let contents = parse_cat_file_batch(&batch_out)?;
         for (path, oid) in blobs {
@@ -194,6 +232,22 @@ impl BareRepo {
             files.insert_regular(path, text);
         }
         Ok(files)
+    }
+
+    /// Makes `oids` available locally and returns them one per line, without duplicates.
+    fn fetch_missing_blobs<'a>(
+        &self,
+        remote: &str,
+        oids: impl Iterator<Item = &'a String>,
+    ) -> Result<Vec<u8>> {
+        let unique: BTreeSet<&str> = oids.map(String::as_str).collect();
+        let oid_input = format_oid_lines(unique.into_iter());
+        let missing = self.find_missing_oid_lines(&oid_input)?;
+        if !missing.is_empty() {
+            let args = ["fetch", "--no-tags", "--depth=1", "--stdin", remote];
+            run_git(&self.path, &args, Some(&missing), self.auth_for(remote))?;
+        }
+        Ok(oid_input)
     }
 
     fn find_missing_oid_lines(&self, oid_input: &[u8]) -> Result<Vec<u8>> {
@@ -221,6 +275,38 @@ impl BareRepo {
         let is_http = remote.starts_with("https://") || remote.starts_with("http://");
         is_http.then_some(self.auth_header.as_deref()).flatten()
     }
+}
+
+/// One changed file, with its contents before and after.
+struct RawChange {
+    path: String,
+    blobs: Vec<String>,
+}
+
+/// Splits `git diff-tree -p` output per file and drops line numbers and object names.
+fn split_patches(output: &[u8]) -> Vec<Vec<u8>> {
+    let mut patches: Vec<Vec<u8>> = Vec::new();
+    let mut index_line: &[u8] = b"";
+    for line in output.split_inclusive(|&byte| byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            patches.push(Vec::new());
+        }
+        let Some(patch) = patches.last_mut() else {
+            continue; // The commit name on the first line.
+        };
+        if line.starts_with(b"index ") {
+            index_line = line;
+        } else if line.starts_with(b"@@ ") {
+            patch.extend_from_slice(b"@@\n");
+        } else {
+            if line.starts_with(b"Binary files ") {
+                // Object names are all that tells two binary changes apart.
+                patch.extend_from_slice(index_line);
+            }
+            patch.extend_from_slice(line);
+        }
+    }
+    patches
 }
 
 fn collect_tree_ownership_entries(
@@ -266,7 +352,8 @@ fn run_git(dir: &Path, args: &[&str], stdin: Option<&[u8]>, auth: Option<&str>) 
     cmd.arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1");
     if let Some(header) = auth {
         cmd.env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")
@@ -356,4 +443,29 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_patches;
+
+    #[test]
+    fn patches_ignore_line_numbers_but_tell_binary_changes_apart() {
+        let text = |line: &str| {
+            format!("diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -{line} +{line} @@ fn\n-index 1\n+index 2\n")
+        };
+        let both = format!("{}{}", text("1"), text("90"));
+        let patches = split_patches(both.as_bytes());
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0], patches[1]);
+        assert!(patches[0].ends_with(b"@@\n-index 1\n+index 2\n"));
+
+        let binary = |new: &str| {
+            let patch = format!(
+                "diff --git a/x b/x\nindex 1..{new} 100644\nBinary files a/x and b/x differ\n"
+            );
+            split_patches(patch.as_bytes())
+        };
+        assert_ne!(binary("2"), binary("3"));
+    }
 }
