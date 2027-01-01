@@ -1,4 +1,5 @@
 pub mod check;
+pub mod init;
 pub mod lint;
 pub mod who;
 
@@ -21,6 +22,8 @@ enum Command {
     Who(who::WhoArgs),
     /// Validate OWNERS files and config.
     Lint(lint::LintArgs),
+    /// Initialize OWNERS files and workflows.
+    Init(init::InitArgs),
 }
 
 pub fn run() -> ExitCode {
@@ -39,5 +42,6 @@ fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Check(args) => check::run(args),
         Command::Who(args) => who::run(args),
         Command::Lint(args) => lint::run(args),
+        Command::Init(args) => init::run(args),
     }
 }
