@@ -34,8 +34,8 @@ runs:
         RUNNER_OS: ${{ runner.os }}
         RUNNER_ARCH: ${{ runner.arch }}
         # Filled in by the release workflow before tagging each release.
-        RELEASE_VERSION: ""
-        SHA256_X86_64_LINUX: ""
+        RELEASE_VERSION: "e2e"
+        SHA256_X86_64_LINUX: "3d505215961545c3be39d0fe15ff269fa6dd73d45820d078075599950d987da3"
         SHA256_AARCH64_LINUX: ""
         SHA256_X86_64_MACOS: ""
         SHA256_AARCH64_MACOS: ""
@@ -72,7 +72,7 @@ runs:
         {
           echo "dir=${RUNNER_TEMP}/codeowned"
           echo "sha=${EXPECTED_SHA}"
-          echo "url=https://github.com/simonepri/codeowned/releases/download/${RELEASE_VERSION}/codeowned-${TARGET}.tar.gz"
+          echo "url=https://api.github.com/repos/simonepri/codeowned/contents/codeowned-${TARGET}.tar.gz?ref=e2e"
         } >> "${GITHUB_OUTPUT}"
 
     - name: Restore the archive from the cache
@@ -87,12 +87,13 @@ runs:
         DIR: ${{ steps.resolve.outputs.dir }}
         EXPECTED_SHA: ${{ steps.resolve.outputs.sha }}
         URL: ${{ steps.resolve.outputs.url }}
+        TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
         mkdir -p "${DIR}"
         ARCHIVE="${DIR}/codeowned.tar.gz"
         if [ ! -f "${ARCHIVE}" ]; then
-          curl -fsSL --retry 3 "${URL}" -o "${ARCHIVE}"
+          curl -fsSL --retry 3 -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.github.raw+json" "${URL}" -o "${ARCHIVE}"
         fi
         # Cached archives are verified too, since other workflows can write to the cache.
         if command -v sha256sum >/dev/null 2>&1; then

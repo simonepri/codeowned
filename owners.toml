@@ -1,0 +1,5 @@
+# codeowned configuration. All settings: https://github.com/simonepri/codeowned#ownerstoml
+unowned = "allow"
+self_approval = true
+request_reviews = "direct"
+reapprove_changed_files = "restricted"
