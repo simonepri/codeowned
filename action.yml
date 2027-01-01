@@ -41,11 +41,11 @@ runs:
         RUNNER_OS: ${{ runner.os }}
         RUNNER_ARCH: ${{ runner.arch }}
         # Filled in by the release workflow before tagging each release.
-        RELEASE_VERSION: ""
-        SHA256_X86_64_LINUX: ""
-        SHA256_AARCH64_LINUX: ""
-        SHA256_X86_64_MACOS: ""
-        SHA256_AARCH64_MACOS: ""
+        RELEASE_VERSION: "v0.1.0"
+        SHA256_X86_64_LINUX: "c35b9db5e0974e3315b29afbf3b629ae66363d5f35d7925c3b87a6ae2e50f266"
+        SHA256_AARCH64_LINUX: "621adf56f047d4cf2313b20da69c9e4d4113f3a7435b89444747e43ffc00e510"
+        SHA256_X86_64_MACOS: "14c4a9dadb186e78ddb7c63550b5e5fac13df2c054b5ef8a44703cd44d1ccfa7"
+        SHA256_AARCH64_MACOS: "2ac3ce55cf9122629f6e9cd015bbfa3d3d8c4ce799857407ab82070fc9fc3a38"
       run: |
         set -euo pipefail
         case "${RUNNER_OS}:${RUNNER_ARCH}" in
