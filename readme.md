@@ -2,16 +2,12 @@
   <a href="https://github.com/simonepri/codeowned">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
-      <img src="assets/logo-light.svg" alt="codeowned" width="380" />
+      <img src="assets/logo-light.svg" alt="codeowned" width="320" />
     </picture>
   </a>
 </p>
 <p align="center">
   <strong>Google-style <code>OWNERS</code> files for GitHub pull requests.</strong>
-  <br/>
-  <sub>
-    Open-source implementation of the <a href="https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files">OWNERS files</a> used by Google, Chromium and Android.
-  </sub>
 </p>
 <p align="center">
   <a href="https://crates.io/crates/codeowned"><img src="https://img.shields.io/crates/v/codeowned.svg" alt="crates.io" /></a>
@@ -32,7 +28,7 @@ src/search/OWNERS       @carol
 src/search/index.rs     <- @carol or @dave can approve
 ```
 
-It's the model that Google, Chromium and Android use, as a single GitHub Action with no server to run.
+It's [the model](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files) that Google, Chromium and Android use, as a single GitHub Action with no server to run.
 
 ## What you see on a pull request
 
