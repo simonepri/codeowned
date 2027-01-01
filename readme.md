@@ -40,7 +40,7 @@ A pull request that changes one of the files below then needs approval from one 
 
 @dave is in every row because the `OWNERS` file in the top folder applies to the whole repository.
 
-[Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work this way. In GitHub's `CODEOWNERS`, only the last matching line counts. Once `src/search/` has its own line, @dave can no longer approve changes there, unless that line also lists @dave.
+[Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work this way. This is different from GitHub's `CODEOWNERS`, where only the last matching line counts: if `src/search/` has its own line, @dave can't approve changes there unless that line also lists @dave.
 
 The action sets a commit status and updates a comment on the pull request:
 
