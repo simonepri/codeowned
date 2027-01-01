@@ -1,0 +1,121 @@
+name: "codeowned"
+description: "Google-style OWNERS enforcement for GitHub pull requests"
+author: "simonepri"
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  pr:
+    description: "Pull request number to check, for events that aren't about a pull request"
+    required: false
+    default: ""
+  token:
+    description: "GitHub token with contents:read, pull-requests:write, and statuses:write (and org members:read if teams are used)"
+    required: false
+    default: ${{ github.token }}
+  status-name:
+    description: "Commit status context name"
+    required: false
+    default: "codeowned"
+  post-status:
+    description: "Whether to post commit statuses to GitHub"
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "Check verdict: approved, waiting, skipped, or error"
+    value: ${{ steps.run.outputs.verdict }}
+  head-sha:
+    description: "Commit the verdict is about, empty when skipped"
+    value: ${{ steps.run.outputs.head-sha }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Choose the release archive
+      id: resolve
+      shell: bash
+      env:
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        # Filled in by the release workflow before tagging each release.
+        RELEASE_VERSION: ""
+        SHA256_X86_64_LINUX: ""
+        SHA256_AARCH64_LINUX: ""
+        SHA256_X86_64_MACOS: ""
+        SHA256_AARCH64_MACOS: ""
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)
+            TARGET="x86_64-unknown-linux-gnu"
+            EXPECTED_SHA="${SHA256_X86_64_LINUX}"
+            ;;
+          Linux:ARM64)
+            TARGET="aarch64-unknown-linux-gnu"
+            EXPECTED_SHA="${SHA256_AARCH64_LINUX}"
+            ;;
+          macOS:X64)
+            TARGET="x86_64-apple-darwin"
+            EXPECTED_SHA="${SHA256_X86_64_MACOS}"
+            ;;
+          macOS:ARM64)
+            TARGET="aarch64-apple-darwin"
+            EXPECTED_SHA="${SHA256_AARCH64_MACOS}"
+            ;;
+          *)
+            echo "unsupported runner: ${RUNNER_OS}/${RUNNER_ARCH}" >&2
+            exit 1
+            ;;
+        esac
+
+        if [ -z "${RELEASE_VERSION}" ] || [ -z "${EXPECTED_SHA}" ]; then
+          echo "missing release version or checksum in action.yml for ${TARGET}" >&2
+          exit 1
+        fi
+
+        {
+          echo "dir=${RUNNER_TEMP}/codeowned"
+          echo "sha=${EXPECTED_SHA}"
+          echo "url=https://github.com/simonepri/codeowned/releases/download/${RELEASE_VERSION}/codeowned-${TARGET}.tar.gz"
+        } >> "${GITHUB_OUTPUT}"
+
+    # Not cached: GitHub only gives these workflows read access to the cache, and looking it up
+    # takes about as long as the download.
+    - name: Download, verify and unpack
+      shell: bash
+      env:
+        DIR: ${{ steps.resolve.outputs.dir }}
+        EXPECTED_SHA: ${{ steps.resolve.outputs.sha }}
+        URL: ${{ steps.resolve.outputs.url }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${DIR}"
+        ARCHIVE="${DIR}/codeowned.tar.gz"
+        curl -fsSL --retry 3 "${URL}" -o "${ARCHIVE}"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+        else
+          echo "${EXPECTED_SHA}  ${ARCHIVE}" | shasum -a 256 -c -
+        fi
+        tar -xzf "${ARCHIVE}" -C "${DIR}" codeowned
+
+    - name: Run codeowned check
+      id: run
+      shell: bash
+      env:
+        BIN: ${{ steps.resolve.outputs.dir }}/codeowned
+        GITHUB_TOKEN: ${{ inputs.token }}
+        INPUT_PR: ${{ inputs.pr }}
+        INPUT_STATUS_NAME: ${{ inputs.status-name }}
+        INPUT_POST_STATUS: ${{ inputs.post-status }}
+      run: |
+        set -euo pipefail
+        if [ -n "${INPUT_PR}" ]; then
+          set -- --repo "${GITHUB_REPOSITORY}" --pr "${INPUT_PR}"
+        fi
+        "${BIN}" check "$@" \
+          --status-name "${INPUT_STATUS_NAME}" \
+          --post-status "${INPUT_POST_STATUS}"
