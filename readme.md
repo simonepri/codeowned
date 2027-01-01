@@ -14,11 +14,7 @@
   <a href="license"><img src="https://img.shields.io/github/license/simonepri/codeowned.svg" alt="license" /></a>
 </p>
 
-## Why
-
-GitHub's `CODEOWNERS` is one file for the whole repository, and only the last matching line counts. Give a team its own folder and everyone above it loses the right to approve there, unless you repeat their names on every line.
-
-With `codeowned`, each folder can have an `OWNERS` file, and owners add up on the way down:
+`codeowned` is a GitHub Action that checks whether a pull request has been approved by the owners of the files it changes. Owners are listed in `OWNERS` files, which can be placed in any folder:
 
 ```text
 OWNERS                  @dave
@@ -28,11 +24,9 @@ src/search/OWNERS       @carol
 src/search/index.rs     <- @carol or @dave can approve
 ```
 
-It's [the model](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files) that Google, Chromium and Android use, as a single GitHub Action with no server to run.
+An `OWNERS` file applies to its folder and everything below it, in addition to the `OWNERS` files of the folders above. This is how [Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work. In GitHub's `CODEOWNERS`, only the last matching line counts, so the owners of a parent folder have to be repeated on every line below it.
 
-## What you see on a pull request
-
-One comment that updates in place, and a commit status you can require before merging:
+The action sets a commit status and posts a comment on the pull request:
 
 > ### ⏳ 1 of 3 files still need an owner's approval
 >
@@ -42,27 +36,25 @@ One comment that updates in place, and a commit status you can require before me
 > | 🟡  | `src/billing/invoice.rs`  | alice, bob    | dave (parent) |
 > | ✅  | `src/billing/receipts.rs` | alice, bob    | alice         |
 
-Only direct owners are asked to review. Parent owners can step in when they're away, and 🟡 shows where that happened.
+Reviews are requested from the direct owners, which are the ones in the closest `OWNERS` file. 🟡 means that only an owner from a parent folder has approved.
 
-## Get started
+## Setup
 
-1. Install the command line tool:
+Install the CLI with Cargo, or download a binary for Linux or macOS from the [latest release](https://github.com/simonepri/codeowned/releases/latest):
 
-   ```bash
-   cargo install codeowned
-   ```
+```bash
+cargo install codeowned
+```
 
-   Or download a binary for Linux or macOS from the [latest release](https://github.com/simonepri/codeowned/releases/latest).
+Then run this in your repository:
 
-2. Create the `OWNERS` file, `owners.toml` and the GitHub workflows:
+```bash
+codeowned init
+```
 
-   ```bash
-   codeowned init
-   ```
+It creates an `OWNERS` file, `owners.toml` and two GitHub workflows. Add at least one owner to `OWNERS` and merge the files. To block merging without approval, make the `codeowned` status required on your main branch. [GitHub Actions setup](docs/setup.md) explains the permissions and the action's inputs.
 
-   Already using something else? `codeowned init --from codeowners` and `--from codeowners-plus` convert your rules, and list every file where the people who can approve would change.
-
-3. Add yourself to `OWNERS`, merge, then require the `codeowned` status on your main branch. See [GitHub Actions setup](docs/setup.md) for the details, including a hardened setup.
+To convert existing rules, use `codeowned init --from codeowners` or `codeowned init --from codeowners-plus`. It lists the files where the set of people who can approve would change.
 
 ## `OWNERS` files
 
@@ -70,14 +62,14 @@ Only direct owners are asked to review. Parent owners can step in when they're a
 # src/billing/OWNERS
 @alice
 @my-org/billing
-file:/src/finance/OWNERS          # share another file's owners
-per-file *.md=*                   # anyone can approve docs
-per-file rates.toml=@bob          # bob can approve this file too
+file:/src/finance/OWNERS          # also the owners listed in this file
+per-file *.md=*                   # anyone can approve Markdown files
+per-file rates.toml=@bob          # @bob can also approve this file
 ```
 
-Add `set noparent` to stop inheriting from the folders above.
+`set noparent` stops a folder from inheriting the owners of the folders above it. It requires at least two owners, so that the folder isn't stuck when one of them leaves.
 
-For files that only certain people may approve, whatever the `OWNERS` files say, add a restriction to `owners.toml`:
+To limit who can approve certain files regardless of the `OWNERS` files, add them to `owners.toml`:
 
 ```toml
 [[restricted]]
@@ -85,24 +77,24 @@ files = ["src/**/*.sql"]
 owners = "/owners/DATABASE_OWNERS"
 ```
 
-The full syntax and all settings are in [Format and configuration](docs/format.md).
+See [Format and configuration](docs/format.md) for the full syntax and all settings.
 
-## Made for real pull requests
+## How approvals work
 
-- **Stacks and rebases:** an approval stays as long as the pull request still makes the same change, even when the one below it merges.
-- **No silent mistakes:** an invalid line in an `OWNERS` file fails the check, instead of being skipped.
-- **No self-service ownership:** rules come from the base branch, so a pull request can't make its author an owner.
-- **Safe exits:** `set noparent` needs at least two owners, so one person leaving can't lock a folder.
-- **Fast:** checking a pull request with 3,000 files takes about 20 ms, plus calls to GitHub.
+- The `OWNERS` files are read from the base branch, so changes to them only apply after they are merged.
+- Authors can approve their own changes to files they own, unless someone else pushed to the branch. Set `self_approval = false` to turn this off.
+- An approval stays valid after a rebase, or after a lower pull request in a stack is merged, if the pull request still makes the same change.
+- An approval doesn't cover files that are added to the pull request later.
+- An invalid line in an `OWNERS` file fails the check.
 
 ## Commands
 
-| Command                | What it does                                                    |
-| ---------------------- | --------------------------------------------------------------- |
-| `codeowned who <path>` | Shows who can approve a file, and which line says so (`--json`) |
-| `codeowned lint`       | Finds mistakes in `OWNERS` files and `owners.toml`              |
-| `codeowned init`       | Creates the starter files, or converts existing rules           |
-| `codeowned check`      | Checks a pull request. This is what the GitHub Action runs      |
+| Command                | Description                                                            |
+| ---------------------- | ---------------------------------------------------------------------- |
+| `codeowned who <path>` | Show who can approve a file and where that is defined                  |
+| `codeowned lint`       | Validate the `OWNERS` files and `owners.toml`                          |
+| `codeowned init`       | Create the initial files, or convert them from another tool            |
+| `codeowned check`      | Check a pull request and report the result. Used by the GitHub Action. |
 
 ```console
 $ codeowned who src/billing/invoice.rs
@@ -112,10 +104,10 @@ File: src/billing/invoice.rs
   @dave [parent] (OWNERS:1)
 ```
 
-## How it compares
+## Alternatives
 
-[Comparison with other tools](docs/compare.md) covers GitHub `CODEOWNERS`, Codeowners Plus, Gerrit `code-owners` and Prow.
+See the [comparison](docs/compare.md) with GitHub `CODEOWNERS`, Codeowners Plus, Gerrit `code-owners` and Prow.
 
 ## License
 
-[Apache 2.0](license). The `OWNERS` parser and matching rules are ported from Gerrit's [`code-owners` plugin](https://gerrit.googlesource.com/plugins/code-owners/). Not affiliated with or endorsed by Google.
+[Apache 2.0](license). The `OWNERS` parser and matching rules are ported from Gerrit's [`code-owners` plugin](https://gerrit.googlesource.com/plugins/code-owners/). This project is not affiliated with Google.
