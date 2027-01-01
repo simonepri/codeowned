@@ -1,0 +1,5 @@
+# codeowned configuration. See docs/format.md for all options.
+identity = "github"
+unowned = "deny"
+self_approval = true
+request_reviews = "direct"

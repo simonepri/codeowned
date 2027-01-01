@@ -1,4 +1,7 @@
 pub mod check;
+pub mod init;
+pub mod lint;
+pub mod who;
 
 use std::process::ExitCode;
 
@@ -16,11 +19,11 @@ enum Command {
     /// Check ownership approvals on a pull request.
     Check(check::CheckArgs),
     /// Show who can approve a file.
-    Who,
+    Who(who::WhoArgs),
     /// Validate OWNERS files and config.
-    Lint,
+    Lint(lint::LintArgs),
     /// Initialize OWNERS files and workflows.
-    Init,
+    Init(init::InitArgs),
 }
 
 pub fn run() -> ExitCode {
@@ -37,8 +40,8 @@ pub fn run() -> ExitCode {
 fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
         Command::Check(args) => check::run(args),
-        Command::Who | Command::Lint | Command::Init => {
-            anyhow::bail!("not implemented yet");
-        }
+        Command::Who(args) => who::run(args),
+        Command::Lint(args) => lint::run(args),
+        Command::Init(args) => init::run(args),
     }
 }
