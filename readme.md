@@ -96,7 +96,7 @@ When using a GitHub App token, pin the required `codeowned` status check to that
 <details>
 <summary>Action inputs and outputs</summary>
 
-The action downloads a prebuilt binary for Linux or macOS (x86-64 or ARM) and caches it in GitHub Actions. Its SHA-256 checksum is pinned in `action.yml` and verified on every run, including cache hits.
+The action downloads a prebuilt binary for Linux or macOS (x86-64 or ARM). Its SHA-256 checksum is pinned in `action.yml` and verified on every run.
 
 | Input         | Default               | Description                                                |
 | ------------- | --------------------- | ---------------------------------------------------------- |

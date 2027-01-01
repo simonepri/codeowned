@@ -103,15 +103,22 @@ pub fn run(args: CheckArgs) -> Result<ExitCode> {
         write_output("verdict", "skipped")?;
         return Ok(ExitCode::SUCCESS);
     }
-    if args.post_status && !args.dry_run {
-        let desc = "Checking code owner approvals";
-        client.post_status(&repo, &head_sha, "pending", &args.status_name, desc)?;
-    }
-
-    let outcomes: Vec<Outcome> = targets
-        .iter()
-        .map(|target| evaluate_pr(&client, &repo, target, &token))
-        .collect();
+    let outcomes = thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            if args.dry_run || !args.post_status {
+                return Ok(());
+            }
+            let desc = "Checking code owner approvals";
+            client.post_status(&repo, &head_sha, "pending", &args.status_name, desc)
+        });
+        let evaluations = targets
+            .iter()
+            .map(|target| evaluate_pr(&client, &repo, target, &token));
+        let outcomes: Vec<Outcome> = evaluations.collect();
+        // Wait, so that "pending" can't replace the result posted below.
+        pending.join().unwrap()?;
+        anyhow::Ok(outcomes)
+    })?;
     if outcomes.iter().any(|o| matches!(o, Outcome::Superseded)) {
         println!("skipping: a pull request changed during evaluation");
         write_output("verdict", "skipped")?;
@@ -158,18 +165,17 @@ fn find_target_prs(
     };
     validate_sha(&event.head_sha)?;
 
-    for pr in client.list_commit_prs(&event.repo, &event.head_sha)? {
+    let (repo, sha) = (&event.repo, &event.head_sha);
+    let (by_commit, by_branch) = thread::scope(|scope| {
+        let by_commit = scope.spawn(|| client.list_commit_prs(repo, sha));
+        let by_branch = match &event.head_ref {
+            Some((owner, branch)) => client.find_open_prs_for_commit(repo, owner, branch, sha),
+            None => Ok(Vec::new()),
+        };
+        (by_commit.join().unwrap(), by_branch)
+    });
+    for pr in by_commit?.into_iter().chain(by_branch?) {
         pr_map.entry(pr.number).or_insert(pr);
-    }
-    if let Some((head_owner, head_branch)) = event.head_ref {
-        for pr in client.find_open_prs_for_commit(
-            &event.repo,
-            &head_owner,
-            &head_branch,
-            &event.head_sha,
-        )? {
-            pr_map.entry(pr.number).or_insert(pr);
-        }
     }
     Ok((event.repo, event.head_sha, pr_map.into_values().collect()))
 }
