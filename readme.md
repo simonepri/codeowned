@@ -205,6 +205,7 @@ When `owners.toml` or the root `OWNERS` file does not yet exist on the base bran
 - An approval covers only the files that were in the pull request when it was given. Files added later still need approval.
 - Moving a file requires approval from owners of both the old path and the new path.
 - An invalid line in an `OWNERS` file fails the check.
+- While a pull request has a merge conflict, GitHub doesn't start workflows for new reviews. Approvals given then count once the conflict is resolved.
 
 ### Changes after an approval
 
@@ -245,21 +246,21 @@ File: src/billing/invoice.rs
 
 ## Alternatives
 
-|                                               | codeowned             | GitHub `CODEOWNERS` | Codeowners Plus    | Gerrit `code-owners` | Prow             |
-| --------------------------------------------- | --------------------- | ------------------- | ------------------ | -------------------- | ---------------- |
-| Runs on                                       | GitHub Actions        | GitHub              | GitHub Actions     | Gerrit server        | Your own server  |
-| Time until the result shows on a pull request | 🟢 10-20 s (estimate) | 🟢 Immediate        | 🟡 10-45 s         | 🟢 Immediate         | 🟡 35-90 s       |
-| Rules in each folder                          | ✅                    | ❌                  | ✅                 | ✅                   | ✅               |
-| Parent owners can approve too                 | ✅                    | ❌ Last match wins  | ❌ One rule wins   | ✅                   | ✅               |
-| Folder can opt out of parent owners           | ✅                    | -                   | -                  | ✅                   | ✅               |
-| Shared lists of owners                        | ✅ Files, teams       | 🟡 Teams            | 🟡 Teams           | ✅ Files             | ✅ Aliases       |
-| GitHub teams                                  | ✅                    | ✅                  | ✅                 | -                    | ❌               |
-| Approval from two groups                      | ❌                    | ❌                  | ✅                 | ❌                   | ❌               |
-| Authors can approve their own files           | ✅                    | ❌                  | ✅ Off by default  | ✅ Off by default    | ✅               |
-| Invalid rules are reported                    | ✅ Fails the check    | ❌ Line is skipped  | ❌ Line is skipped | ✅ Blocks submitting | 🟡 With a plugin |
-| Moving a file needs the old folder's owners   | ✅                    | 🟡 Not documented   | ❌                 | ✅                   | ❌               |
+|                                               | codeowned          | GitHub `CODEOWNERS` | Codeowners Plus    | Gerrit `code-owners` | Prow             |
+| --------------------------------------------- | ------------------ | ------------------- | ------------------ | -------------------- | ---------------- |
+| Runs on                                       | GitHub Actions     | GitHub              | GitHub Actions     | Gerrit server        | Your own server  |
+| Time until the result shows on a pull request | 🟢 5-25 s          | 🟢 Immediate        | 🟡 10-45 s         | 🟢 Immediate         | 🟡 35-90 s       |
+| Rules in each folder                          | ✅                 | ❌                  | ✅                 | ✅                   | ✅               |
+| Parent owners can approve too                 | ✅                 | ❌ Last match wins  | ❌ One rule wins   | ✅                   | ✅               |
+| Folder can opt out of parent owners           | ✅                 | -                   | -                  | ✅                   | ✅               |
+| Shared lists of owners                        | ✅ Files, teams    | 🟡 Teams            | 🟡 Teams           | ✅ Files             | ✅ Aliases       |
+| GitHub teams                                  | ✅                 | ✅                  | ✅                 | -                    | ❌               |
+| Approval from two groups                      | ❌                 | ❌                  | ✅                 | ❌                   | ❌               |
+| Authors can approve their own files           | ✅                 | ❌                  | ✅ Off by default  | ✅ Off by default    | ✅               |
+| Invalid rules are reported                    | ✅ Fails the check | ❌ Line is skipped  | ❌ Line is skipped | ✅ Blocks submitting | 🟡 With a plugin |
+| Moving a file needs the old folder's owners   | ✅                 | 🟡 Not documented   | ❌                 | ✅                   | ❌               |
 
-Based on each tool's documentation and source as of December 2026. The times include waiting for a runner and depend on your repository. Those for Codeowners Plus and Prow were measured on recent pull requests in the Codeowners Plus and Kubernetes repositories, and the others are estimates.
+Based on each tool's documentation and source as of December 2026. The times include waiting for a runner and depend on your repository. Those for codeowned were measured on test pull requests in a small repository: 4-14 s after a push or a new base branch and about 20 s after a review. Those for Codeowners Plus and Prow were measured on recent pull requests in the Codeowners Plus and Kubernetes repositories.
 
 ## License
 
