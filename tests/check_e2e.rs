@@ -1221,9 +1221,8 @@ fn head_moved_during_evaluation_skipped() {
     assert!(mock.state.lock().unwrap().comments.is_empty());
 }
 
-#[test]
-fn retargeting_one_of_two_prs_mid_run_never_turns_the_commit_green() {
-    let repo = TestRepo::new();
+/// Two PRs with the same head commit: 42 waits for approval and 43 is approved.
+fn waiting_and_approved_prs(repo: &TestRepo) -> MockState {
     repo.write("OWNERS", "@alice\n");
     repo.write("file.rs", "v1\n");
     let base_sha = repo.commit("base");
@@ -1248,8 +1247,30 @@ fn retargeting_one_of_two_prs_mid_run_never_turns_the_commit_green() {
     });
     state.pr_reviews.insert(42, vec![]);
     state.pr_reviews.insert(43, vec![approval]);
-    state.pr_base_ref_on_reread = Some("next".into());
+    state
+}
 
+#[test]
+fn one_waiting_pr_keeps_the_shared_commit_pending() {
+    let repo = TestRepo::new();
+    let state = waiting_and_approved_prs(&repo);
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    let run = run_check(&repo, &mock.base_url, 42, &gh_out);
+    assert!(run.status.success());
+    let output = fs::read_to_string(&gh_out).unwrap();
+    assert!(output.contains("verdict=waiting"), "{output}");
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.posted_statuses.last().unwrap()["state"], "pending");
+    assert_eq!(st.comments.len(), 2);
+}
+
+#[test]
+fn retargeting_one_of_two_prs_mid_run_never_turns_the_commit_green() {
+    let repo = TestRepo::new();
+    let mut state = waiting_and_approved_prs(&repo);
+    state.pr_base_ref_on_reread = Some("next".into());
     let mock = MockGitHub::start(&repo.path, state);
     let out_dir = TempDir::new().unwrap();
     let gh_out = out_dir.path().join("out");
@@ -1262,6 +1283,25 @@ fn retargeting_one_of_two_prs_mid_run_never_turns_the_commit_green() {
     assert_eq!(st.posted_statuses.len(), 1);
     assert_eq!(st.posted_statuses[0]["state"], "pending");
     assert!(st.comments.is_empty());
+}
+
+#[test]
+fn owners_file_that_is_not_utf8_fails_the_check() {
+    let repo = TestRepo::new();
+    fs::write(repo.path.join("OWNERS"), b"@alice\n# caf\xe9\n").unwrap();
+    repo.write("file.rs", "v1\n");
+    let base_sha = repo.commit("base");
+    repo.checkout_new("feature");
+    repo.write("file.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let state = base_state(&base_sha, &head_sha, &["author", "alice"]);
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let run = run_check(&repo, &mock.base_url, 42, &out_dir.path().join("out"));
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("OWNERS: invalid UTF-8"), "{stderr}");
 }
 
 #[test]

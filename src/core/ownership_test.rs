@@ -317,3 +317,16 @@ owners = "/owners/ROOT_OWNERS"
         vec!["@root1", "@root2"]
     );
 }
+
+#[test]
+fn file_import_does_not_bring_in_set_noparent_but_include_does() {
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root\n");
+    files.insert_regular("shared/OWNERS", "set noparent\n@shared\n");
+    files.insert_regular("a/OWNERS", "file:/shared/OWNERS\n");
+    files.insert_regular("b/OWNERS", "include /shared/OWNERS\n");
+
+    let users = |path| resolve_users(&files, &Config::default(), path).unwrap();
+    assert_eq!(users("a/x.rs"), ["@root", "@shared"]);
+    assert_eq!(users("b/x.rs"), ["@shared"]);
+}

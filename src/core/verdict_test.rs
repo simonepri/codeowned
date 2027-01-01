@@ -459,3 +459,37 @@ fn author_in_team_counts_as_self_approval_and_blocks_when_disabled() {
         BTreeSet::from(["my-org/devs".into()])
     );
 }
+
+/// Evaluates a PR that changes only `path`, with no approvals.
+fn status_without_approvals(files: &OwnershipFiles, config: &str, path: &str) -> OverallStatus {
+    evaluate(EvaluateInput {
+        config: &Config::parse(config).unwrap(),
+        files,
+        changed_files: &[path.into()],
+        pr_author: "author",
+        self_approval_allowed: false,
+        self_approval_note: None,
+        reviews: &[],
+        team_members: &BTreeMap::new(),
+        write_access: &access(&["author"]),
+    })
+    .unwrap()
+    .status
+}
+
+#[test]
+fn unowned_files_pass_or_wait_depending_on_config() {
+    let files = OwnershipFiles::default();
+    let status = |config| status_without_approvals(&files, config, "a.rs");
+    assert_eq!(status("unowned = \"allow\"\n"), OverallStatus::Approved);
+    assert_eq!(status("unowned = \"deny\"\n"), OverallStatus::Waiting);
+}
+
+#[test]
+fn set_noparent_without_owners_waits_instead_of_counting_as_unowned() {
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root\n");
+    files.insert_regular("sub/OWNERS", "set noparent\n");
+    let status = status_without_approvals(&files, "", "sub/a.rs");
+    assert_eq!(status, OverallStatus::Waiting);
+}
