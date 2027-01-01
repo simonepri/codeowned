@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -9,6 +9,7 @@ use tempfile::TempDir;
 
 use crate::core::files::{is_ownership_path, OwnershipFiles};
 
+/// Verifies that `sha` is a 40- or 64-character hexadecimal Git object ID.
 pub fn validate_sha(sha: &str) -> Result<()> {
     if !(sha.len() == 40 || sha.len() == 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("invalid git SHA: {sha:?}");
@@ -16,6 +17,7 @@ pub fn validate_sha(sha: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rejects empty, option-like, or multiline untrusted Git CLI arguments.
 pub fn validate_git_arg(arg: &str, label: &str) -> Result<()> {
     if arg.is_empty() || arg.starts_with('-') || arg.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r'))
     {
@@ -24,30 +26,33 @@ pub fn validate_git_arg(arg: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Builds the base repository clone URL from `GITHUB_SERVER_URL` or `https://github.com`.
 pub fn remote_url(repo: &str) -> Result<String> {
     validate_git_arg(repo, "repository")?;
-    let env = std::env::var("GITHUB_SERVER_URL").unwrap_or_default();
-    let base = if env.trim().is_empty() {
+    let env_url = std::env::var("GITHUB_SERVER_URL").unwrap_or_default();
+    let base = if env_url.trim().is_empty() {
         "https://github.com"
     } else {
-        env.trim_end_matches('/')
+        env_url.trim_end_matches('/')
     };
     validate_git_arg(base, "GITHUB_SERVER_URL")?;
     Ok(format!("{base}/{repo}.git"))
 }
 
+/// Returns the Git repository top-level directory containing `start`.
 pub fn find_repo_root(start: &Path) -> Result<PathBuf> {
-    let out = run_git(start, &["rev-parse", "--show-toplevel"], None, None)?;
-    Ok(PathBuf::from(
-        String::from_utf8(out)?.trim_end_matches(['\r', '\n']),
-    ))
+    let output = run_git(start, &["rev-parse", "--show-toplevel"], None, None)?;
+    let root = String::from_utf8(output)?;
+    Ok(PathBuf::from(root.trim_end_matches(['\r', '\n'])))
 }
 
+/// Lists all tracked file paths relative to `repo_root`.
 pub fn list_tracked_files(repo_root: &Path) -> Result<Vec<String>> {
-    nul_paths(&run_git(repo_root, &["ls-files", "-z"], None, None)?)
+    parse_nul_paths(&run_git(repo_root, &["ls-files", "-z"], None, None)?)
 }
 
 /// Loads all `owners.toml`, `OWNERS`, `*_OWNERS`, and `OWNERS_*` files from the local checkout.
+/// Files deleted from the working tree without `git rm` are treated as missing.
 pub fn load_from_checkout(repo_root: &Path) -> Result<OwnershipFiles> {
     let args = [
         "ls-files",
@@ -56,48 +61,64 @@ pub fn load_from_checkout(repo_root: &Path) -> Result<OwnershipFiles> {
         "--others",
         "--exclude-standard",
     ];
-    let out = run_git(repo_root, &args, None, None)?;
-    let paths: BTreeSet<_> = nul_paths(&out)?
+    let output = run_git(repo_root, &args, None, None)?;
+    let paths: BTreeSet<String> = parse_nul_paths(&output)?
         .into_iter()
-        .filter(|p| is_ownership_path(p))
+        .filter(|path| is_ownership_path(path))
         .collect();
+
     let mut files = OwnershipFiles::default();
-    for rel in paths {
-        let full = repo_root.join(&rel);
-        let meta = fs::symlink_metadata(&full).with_context(|| format!("failed to stat {rel}"))?;
-        if meta.file_type().is_symlink() {
-            files.insert_non_regular(rel, "symlink");
-        } else if meta.is_dir() {
-            files.insert_non_regular(rel, "directory");
-        } else if !meta.is_file() {
-            files.insert_non_regular(rel, "non-regular file");
-        } else {
-            let text = fs::read_to_string(&full).with_context(|| format!("read {rel}"))?;
-            files.insert_regular(rel, text);
-        }
+    for rel_path in paths {
+        read_checkout_entry(repo_root, &rel_path, &mut files)?;
     }
     Ok(files)
+}
+
+fn read_checkout_entry(repo_root: &Path, rel_path: &str, files: &mut OwnershipFiles) -> Result<()> {
+    let full_path = repo_root.join(rel_path);
+    let metadata = match fs::symlink_metadata(&full_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("failed to stat {rel_path}")),
+    };
+    if metadata.file_type().is_symlink() {
+        files.insert_non_regular(rel_path, "symlink");
+    } else if metadata.is_dir() {
+        files.insert_non_regular(rel_path, "directory");
+    } else if !metadata.is_file() {
+        files.insert_non_regular(rel_path, "non-regular file");
+    } else {
+        match fs::read_to_string(&full_path) {
+            Ok(text) => files.insert_regular(rel_path, text),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("failed to read {rel_path}")),
+        }
+    }
+    Ok(())
 }
 
 /// Temporary bare Git repository used by `codeowned check` without a working tree.
 pub struct BareRepo {
     _dir: TempDir,
     path: PathBuf,
-    auth: Option<String>,
+    auth_header: Option<String>,
 }
 
 impl BareRepo {
     pub fn init(token: &str) -> Result<Self> {
         let dir = TempDir::new()?;
         run_git(dir.path(), &["init", "--bare"], None, None)?;
-        let auth = (!token.is_empty()).then(|| {
-            let raw = format!("x-access-token:{token}");
-            format!("Authorization: Basic {}", encode_base64(raw.as_bytes()))
+        let auth_header = (!token.is_empty()).then(|| {
+            let credentials = format!("x-access-token:{token}");
+            format!(
+                "Authorization: Basic {}",
+                encode_base64(credentials.as_bytes())
+            )
         });
         Ok(Self {
             path: dir.path().to_path_buf(),
             _dir: dir,
-            auth,
+            auth_header,
         })
     }
 
@@ -129,9 +150,9 @@ impl BareRepo {
             return Ok(Vec::new());
         }
         let args = ["diff-tree", "-r", "-z", "--no-renames", base_sha, head_sha];
-        let out = self.git(&args)?;
+        let output = self.run_local(&args)?;
         let mut paths = BTreeSet::new();
-        let mut fields = out.split(|&b| b == 0);
+        let mut fields = output.split(|&byte| byte == 0);
         while let Some(meta) = fields.next() {
             if meta.starts_with(b":") {
                 let path = fields.next().context("truncated git diff-tree record")?;
@@ -141,56 +162,31 @@ impl BareRepo {
         Ok(paths.into_iter().collect())
     }
 
-    pub fn load_from_commit(&self, remote: &str, sha: &str) -> Result<OwnershipFiles> {
+    /// Loads all ownership files at `commit_sha` via `ls-tree` + batch fetch/read.
+    pub fn load_from_commit(&self, remote: &str, commit_sha: &str) -> Result<OwnershipFiles> {
         validate_git_arg(remote, "remote URL")?;
-        validate_sha(sha)?;
-        let ls = self.git(&["ls-tree", "-r", "-z", sha])?;
-        let mut files = OwnershipFiles::default();
-        let mut blobs = Vec::new();
-        for raw in ls.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let (meta, path) = std::str::from_utf8(raw)?
-                .split_once('\t')
-                .context("unexpected ls-tree")?;
-            if !is_ownership_path(path) {
-                continue;
-            }
-            let mut p = meta.split_whitespace();
-            let (Some(mode), Some(kind), Some(oid)) = (p.next(), p.next(), p.next()) else {
-                bail!("unexpected ls-tree metadata: {meta:?}");
-            };
-            match (mode, kind) {
-                ("120000", _) => files.insert_non_regular(path, "symlink"),
-                ("160000", _) | (_, "commit") => files.insert_non_regular(path, "submodule"),
-                (_, "tree") => files.insert_non_regular(path, "directory"),
-                (_, "blob") => blobs.push((path.to_string(), oid.to_string())),
-                _ => files.insert_non_regular(path, format!("mode {mode}")),
-            }
-        }
+        validate_sha(commit_sha)?;
+        let tree_out = self.run_local(&["ls-tree", "-r", "-z", commit_sha])?;
+        let (mut files, blobs) = collect_tree_ownership_entries(&tree_out)?;
         if blobs.is_empty() {
             return Ok(files);
         }
 
-        let unique: BTreeSet<&str> = blobs.iter().map(|(_, o)| o.as_str()).collect();
-        let mut oid_bytes = Vec::new();
-        for o in &unique {
-            oid_bytes.extend_from_slice(o.as_bytes());
-            oid_bytes.push(b'\n');
-        }
-        let check = self.git_in(&["cat-file", "--batch-check"], &oid_bytes)?;
-        let mut missing = Vec::new();
-        for line in String::from_utf8_lossy(&check).lines() {
-            let mut p = line.split_whitespace();
-            if let (Some(oid), Some("missing")) = (p.next(), p.next()) {
-                missing.extend_from_slice(oid.as_bytes());
-                missing.push(b'\n');
-            }
-        }
-        if !missing.is_empty() {
+        let unique_oids: BTreeSet<&str> = blobs.iter().map(|(_, oid)| oid.as_str()).collect();
+        let oid_input = format_oid_lines(unique_oids.iter().copied());
+        let missing_input = self.find_missing_oid_lines(&oid_input)?;
+        if !missing_input.is_empty() {
             let args = ["fetch", "--no-tags", "--depth=1", "--stdin", remote];
-            run_git(&self.path, &args, Some(&missing), self.auth_for(remote))?;
+            run_git(
+                &self.path,
+                &args,
+                Some(&missing_input),
+                self.auth_for(remote),
+            )?;
         }
-        let batch = self.git_in(&["cat-file", "--batch"], &oid_bytes)?;
-        let contents = parse_cat_file_batch(&batch)?;
+
+        let batch_out = self.run_stdin(&["cat-file", "--batch"], &oid_input)?;
+        let contents = parse_cat_file_batch(&batch_out)?;
         for (path, oid) in blobs {
             let bytes = contents.get(&oid).context("missing fetched blob")?;
             let text = String::from_utf8(bytes.clone())
@@ -200,18 +196,69 @@ impl BareRepo {
         Ok(files)
     }
 
-    fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
+    fn find_missing_oid_lines(&self, oid_input: &[u8]) -> Result<Vec<u8>> {
+        let check_out = self.run_stdin(&["cat-file", "--batch-check"], oid_input)?;
+        let mut missing = Vec::new();
+        for line in String::from_utf8_lossy(&check_out).lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(oid), Some("missing")) = (parts.next(), parts.next()) {
+                missing.extend_from_slice(oid.as_bytes());
+                missing.push(b'\n');
+            }
+        }
+        Ok(missing)
+    }
+
+    fn run_local(&self, args: &[&str]) -> Result<Vec<u8>> {
         run_git(&self.path, args, None, None)
     }
 
-    fn git_in(&self, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>> {
+    fn run_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>> {
         run_git(&self.path, args, Some(stdin), None)
     }
 
     fn auth_for(&self, remote: &str) -> Option<&str> {
-        let http = remote.starts_with("https://") || remote.starts_with("http://");
-        http.then_some(self.auth.as_deref()).flatten()
+        let is_http = remote.starts_with("https://") || remote.starts_with("http://");
+        is_http.then_some(self.auth_header.as_deref()).flatten()
     }
+}
+
+fn collect_tree_ownership_entries(
+    tree_out: &[u8],
+) -> Result<(OwnershipFiles, Vec<(String, String)>)> {
+    let mut files = OwnershipFiles::default();
+    let mut blobs = Vec::new();
+    for raw in tree_out
+        .split(|&byte| byte == 0)
+        .filter(|row| !row.is_empty())
+    {
+        let line = std::str::from_utf8(raw)?;
+        let (meta, path) = line.split_once('\t').context("unexpected ls-tree")?;
+        if !is_ownership_path(path) {
+            continue;
+        }
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+            bail!("unexpected ls-tree metadata: {meta:?}");
+        };
+        match (mode, kind) {
+            ("120000", _) => files.insert_non_regular(path, "symlink"),
+            ("160000", _) | (_, "commit") => files.insert_non_regular(path, "submodule"),
+            (_, "tree") => files.insert_non_regular(path, "directory"),
+            (_, "blob") => blobs.push((path.to_string(), oid.to_string())),
+            _ => files.insert_non_regular(path, format!("mode {mode}")),
+        }
+    }
+    Ok((files, blobs))
+}
+
+fn format_oid_lines<'a>(oids: impl Iterator<Item = &'a str>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for oid in oids {
+        buf.extend_from_slice(oid.as_bytes());
+        buf.push(b'\n');
+    }
+    buf
 }
 
 fn run_git(dir: &Path, args: &[&str], stdin: Option<&[u8]>, auth: Option<&str>) -> Result<Vec<u8>> {
@@ -220,12 +267,12 @@ fn run_git(dir: &Path, args: &[&str], stdin: Option<&[u8]>, auth: Option<&str>) 
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(h) = auth {
-        cmd.env("GIT_CONFIG_COUNT", "1");
-        cmd.env("GIT_CONFIG_KEY_0", "http.extraHeader");
-        cmd.env("GIT_CONFIG_VALUE_0", h);
+    if let Some(header) = auth {
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", header);
     }
-    let out = if let Some(input) = stdin {
+    let output = if let Some(input) = stdin {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -239,72 +286,74 @@ fn run_git(dir: &Path, args: &[&str], stdin: Option<&[u8]>, auth: Option<&str>) 
     } else {
         cmd.output()?
     };
-    if !out.status.success() {
+    if !output.status.success() {
         bail!(
             "git {} failed: {}",
             args[0],
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(out.stdout)
+    Ok(output.stdout)
 }
 
 fn parse_cat_file_batch(stdout: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
-    let (mut blobs, mut pos) = (HashMap::new(), 0);
-    while pos < stdout.len() {
-        let nl = stdout[pos..]
+    let mut blobs = HashMap::new();
+    let mut offset = 0;
+    while offset < stdout.len() {
+        let nl = stdout[offset..]
             .iter()
-            .position(|&b| b == b'\n')
+            .position(|&byte| byte == b'\n')
             .context("truncated batch header")?;
-        let hdr = std::str::from_utf8(&stdout[pos..pos + nl])?;
-        pos += nl + 1;
-        let mut p = hdr.split_whitespace();
-        let (Some(oid), Some(kind), Some(sz)) = (p.next(), p.next(), p.next()) else {
-            bail!("unexpected git cat-file header: {hdr:?}");
+        let header = std::str::from_utf8(&stdout[offset..offset + nl])?;
+        offset += nl + 1;
+        let mut parts = header.split_whitespace();
+        let (Some(oid), Some(kind), Some(size_str)) = (parts.next(), parts.next(), parts.next())
+        else {
+            bail!("unexpected git cat-file header: {header:?}");
         };
         if kind == "missing" {
             bail!("blob {oid} missing after fetch");
         }
-        let size: usize = sz.parse()?;
-        if pos + size + 1 > stdout.len() {
+        let size: usize = size_str.parse()?;
+        if offset + size + 1 > stdout.len() {
             bail!("truncated git cat-file body for {oid}");
         }
-        blobs.insert(oid.into(), stdout[pos..pos + size].to_vec());
-        pos += size + 1;
+        blobs.insert(oid.into(), stdout[offset..offset + size].to_vec());
+        offset += size + 1;
     }
     Ok(blobs)
 }
 
-fn nul_paths(stdout: &[u8]) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for raw in stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        out.push(std::str::from_utf8(raw)?.to_string());
+fn parse_nul_paths(stdout: &[u8]) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for raw in stdout
+        .split(|&byte| byte == 0)
+        .filter(|row| !row.is_empty())
+    {
+        paths.push(std::str::from_utf8(raw)?.to_string());
     }
-    Ok(out)
+    Ok(paths)
 }
 
 fn encode_base64(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for c in input.chunks(3) {
-        let (b0, b1, b2) = (
-            c[0] as u32,
-            *c.get(1).unwrap_or(&0) as u32,
-            *c.get(2).unwrap_or(&0) as u32,
-        );
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 {
-            T[((n >> 6) & 63) as usize] as char
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        encoded.push(TABLE[((n >> 18) & 63) as usize] as char);
+        encoded.push(TABLE[((n >> 12) & 63) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
         } else {
             '='
         });
-        out.push(if c.len() > 2 {
-            T[(n & 63) as usize] as char
+        encoded.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
         } else {
             '='
         });
     }
-    out
+    encoded
 }

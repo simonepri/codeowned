@@ -8,14 +8,7 @@ use crate::core::glob::Glob;
 use crate::core::owners_file::{is_valid_owners_filename, OwnerRef};
 use crate::core::ownership::resolve_import_path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum IdentityMode {
-    #[default]
-    Github,
-    Email,
-}
-
+/// Behavior when a changed file matches no `OWNERS` or `[[restricted]]` rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnownedPolicy {
@@ -24,6 +17,7 @@ pub enum UnownedPolicy {
     Deny,
 }
 
+/// Which owning layer receives review requests when a file awaits approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RequestReviews {
@@ -33,22 +27,31 @@ pub enum RequestReviews {
     None,
 }
 
+/// Root-anchored glob pattern used in `[[restricted]]` rules.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct RootGlob(pub Glob);
 
 impl TryFrom<String> for RootGlob {
     type Error = String;
-    fn try_from(pat: String) -> std::result::Result<Self, String> {
-        if pat.starts_with('/') {
+    fn try_from(pattern: String) -> std::result::Result<Self, String> {
+        if pattern.starts_with('/') {
             return Err(format!(
-                "restricted pattern {pat:?} must not start with '/'"
+                "restricted pattern {pattern:?} must not start with '/'"
             ));
         }
-        Glob::parse_root(&pat).map(Self).map_err(|e| e.to_string())
+        if !pattern.contains('/') && pattern.contains('*') && pattern != "**" {
+            return Err(format!(
+                "{pattern:?} matches only in the root folder; write \"**/{pattern}\""
+            ));
+        }
+        Glob::parse_root(&pattern)
+            .map(Self)
+            .map_err(|e| e.to_string())
     }
 }
 
+/// Protected path rule that overrides normal `OWNERS` inheritance.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestrictedRule {
@@ -56,10 +59,10 @@ pub struct RestrictedRule {
     pub owners: String,
 }
 
+/// Repository configuration parsed from `owners.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
-    pub identity: IdentityMode,
     pub default_domain: Option<String>,
     pub unowned: UnownedPolicy,
     pub self_approval: bool,
@@ -72,7 +75,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            identity: IdentityMode::Github,
             default_domain: None,
             unowned: UnownedPolicy::Allow,
             self_approval: true,
@@ -84,6 +86,7 @@ impl Default for Config {
     }
 }
 
+/// Owner identity after expanding short emails and `[identities]` mappings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ResolvedOwner {
     User(String),
@@ -95,84 +98,80 @@ pub enum ResolvedOwner {
 impl fmt::Display for ResolvedOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::User(u) => write!(f, "@{u}"),
+            Self::User(login) => write!(f, "@{login}"),
             Self::Team { org, slug } => write!(f, "@{org}/{slug}"),
-            Self::UnmappedEmail(e) => write!(f, "{e}"),
+            Self::UnmappedEmail(email) => write!(f, "{email}"),
             Self::Wildcard => write!(f, "*"),
         }
     }
 }
 
 impl Config {
+    /// Parses and normalizes `owners.toml`, rejecting unknown keys and invalid patterns.
     pub fn parse(content: &str) -> Result<Self> {
-        let mut cfg: Self =
+        let mut config: Self =
             toml::from_str(content).map_err(|e| anyhow::anyhow!("invalid owners.toml: {e}"))?;
-        if let Some(d) = &mut cfg.default_domain {
-            *d = d.to_ascii_lowercase();
-            if d.is_empty() || d.contains('@') || d.chars().any(char::is_whitespace) {
-                bail!("invalid owners.toml: invalid default_domain {d:?}");
+        if let Some(domain) = &mut config.default_domain {
+            *domain = domain.to_ascii_lowercase();
+            if domain.is_empty() || domain.contains('@') || domain.chars().any(char::is_whitespace)
+            {
+                bail!("invalid owners.toml: invalid default_domain {domain:?}");
             }
         }
-        for p in &mut cfg.trusted_pushers {
-            let norm = p.trim().trim_start_matches('@').to_ascii_lowercase();
-            if norm.is_empty() || norm.chars().any(char::is_whitespace) {
-                bail!("invalid owners.toml: invalid trusted_pusher {p:?}");
+        for pusher in &mut config.trusted_pushers {
+            let normalized = pusher.trim().trim_start_matches('@').to_ascii_lowercase();
+            if normalized.is_empty() || normalized.chars().any(char::is_whitespace) {
+                bail!("invalid owners.toml: invalid trusted_pusher {pusher:?}");
             }
-            *p = norm;
+            *pusher = normalized;
         }
-        for (i, r) in cfg.restricted.iter_mut().enumerate() {
-            if r.files.is_empty() {
-                bail!("invalid owners.toml: restricted[{i}].files cannot be empty");
+        for (index, rule) in config.restricted.iter_mut().enumerate() {
+            if rule.files.is_empty() {
+                bail!("invalid owners.toml: restricted[{index}].files cannot be empty");
             }
-            let norm = normalize_repo_path(&r.owners).map_err(|e| anyhow::anyhow!("{e}"))?;
-            if !is_valid_owners_filename(&norm) {
-                bail!("invalid owners.toml: restricted[{i}].owners must be an OWNERS file");
+            let normalized =
+                normalize_repo_path(&rule.owners).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !is_valid_owners_filename(&normalized) {
+                bail!("invalid owners.toml: restricted[{index}].owners must be an OWNERS file");
             }
-            r.owners = norm;
+            rule.owners = normalized;
         }
-        let mut ids = BTreeMap::new();
-        for (k, v) in cfg.identities {
-            let kl = k.trim().to_ascii_lowercase();
-            let vl = v.trim().trim_start_matches('@').to_ascii_lowercase();
-            if kl.is_empty() || vl.is_empty() || vl.chars().any(char::is_whitespace) {
-                bail!("invalid owners.toml: invalid identity mapping {k:?} = {v:?}");
-            }
-            ids.insert(kl, vl);
-        }
-        cfg.identities = ids;
-        Ok(cfg)
+        config.identities = normalize_identities(config.identities)?;
+        Ok(config)
     }
 
     pub fn resolve_owner(&self, owner: &OwnerRef) -> Result<ResolvedOwner> {
         match owner {
             OwnerRef::Wildcard => Ok(ResolvedOwner::Wildcard),
-            OwnerRef::Handle(u) => Ok(ResolvedOwner::User(u.clone())),
+            OwnerRef::Handle(login) => Ok(ResolvedOwner::User(login.clone())),
             OwnerRef::Team { org, slug } => Ok(ResolvedOwner::Team {
                 org: org.clone(),
                 slug: slug.clone(),
             }),
             OwnerRef::ShortEmail(local) => {
-                let d = self.default_domain.as_deref().ok_or_else(|| {
+                let domain = self.default_domain.as_deref().ok_or_else(|| {
                     anyhow::anyhow!("cannot resolve '{local}@' without default_domain")
                 })?;
-                Ok(self.lookup_email(&format!("{local}@{d}")))
+                Ok(self.lookup_email(&format!("{local}@{domain}")))
             }
-            OwnerRef::Email(e) => Ok(self.lookup_email(e)),
+            OwnerRef::Email(email) => Ok(self.lookup_email(email)),
         }
     }
 
     pub fn is_trusted_pusher(&self, login: &str) -> bool {
-        self.trusted_pushers.iter().any(|p| p == login)
+        self.trusted_pushers.iter().any(|pusher| pusher == login)
     }
 
     fn lookup_email(&self, email: &str) -> ResolvedOwner {
-        if let Some(u) = self.identities.get(email) {
-            return ResolvedOwner::User(u.clone());
+        if let Some(login) = self.identities.get(email) {
+            return ResolvedOwner::User(login.clone());
         }
-        if let (Some(dd), Some((local, dom))) = (&self.default_domain, email.split_once('@')) {
-            if dom == dd {
-                if let Some(u) = self.identities.get(local) {
-                    return ResolvedOwner::User(u.clone());
+        if let (Some(default_domain), Some((local, domain))) =
+            (&self.default_domain, email.split_once('@'))
+        {
+            if domain == default_domain {
+                if let Some(login) = self.identities.get(local) {
+                    return ResolvedOwner::User(login.clone());
                 }
             }
         }
@@ -180,12 +179,28 @@ impl Config {
     }
 }
 
+fn normalize_identities(raw: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut normalized = BTreeMap::new();
+    for (key, value) in raw {
+        let key_lower = key.trim().to_ascii_lowercase();
+        let value_lower = value.trim().trim_start_matches('@').to_ascii_lowercase();
+        if key_lower.is_empty()
+            || value_lower.is_empty()
+            || value_lower.chars().any(char::is_whitespace)
+        {
+            bail!("invalid owners.toml: invalid identity mapping {key:?} = {value:?}");
+        }
+        normalized.insert(key_lower, value_lower);
+    }
+    Ok(normalized)
+}
+
 pub fn normalize_repo_path(raw: &str) -> std::result::Result<String, String> {
-    let t = raw.trim();
-    if t.is_empty() || t.chars().any(char::is_whitespace) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return Err(format!("invalid path {raw:?}"));
     }
-    resolve_import_path("", &format!("/{t}"))
+    resolve_import_path("", &format!("/{trimmed}"))
 }
 
 #[cfg(test)]

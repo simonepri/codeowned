@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn empty_config_uses_safe_defaults() {
     let cfg = Config::parse("").unwrap();
-    assert_eq!(cfg.identity, IdentityMode::Github);
     assert_eq!(cfg.unowned, UnownedPolicy::Allow);
     assert!(cfg.self_approval);
     assert_eq!(cfg.request_reviews, RequestReviews::Direct);
@@ -15,7 +14,6 @@ fn empty_config_uses_safe_defaults() {
 #[test]
 fn full_config_parses_and_lowercases() {
     let toml = r#"
-identity = "email"
 default_domain = "Example.COM"
 unowned = "deny"
 self_approval = false
@@ -31,7 +29,6 @@ Bob = "Bob-GH"
 "Carol@Other.org" = "@Carol-GH"
 "#;
     let cfg = Config::parse(toml).unwrap();
-    assert_eq!(cfg.identity, IdentityMode::Email);
     assert_eq!(cfg.default_domain.as_deref(), Some("example.com"));
     assert_eq!(cfg.unowned, UnownedPolicy::Deny);
     assert!(!cfg.self_approval);
@@ -39,18 +36,19 @@ Bob = "Bob-GH"
     assert!(cfg.is_trusted_pusher("my-bot[bot]"));
     assert_eq!(cfg.restricted.len(), 1);
     assert_eq!(cfg.restricted[0].owners, "owners/DATABASE_OWNERS");
-    // B3: root glob **/*.sql matches both direct children and nested files.
+    // Root glob **/*.sql matches both direct children and nested files.
     assert!(cfg.restricted[0].files[0].0.matches("src/product/a.sql"));
     assert!(cfg.restricted[0].files[0].0.matches("src/product/a/b.sql"));
 }
 
 #[test]
-fn unknown_keys_are_rejected() {
+fn unknown_keys_and_identity_mode_are_rejected() {
     assert!(Config::parse("unknown_key = true\n").is_err());
+    assert!(Config::parse("identity = \"email\"\n").is_err());
     assert!(Config::parse(
         r#"
 [[restricted]]
-files = ["*.sql"]
+files = ["**/*.sql"]
 owners = "/OWNERS"
 extra = 1
 "#,
@@ -63,11 +61,16 @@ fn invalid_restricted_entries_fail() {
     for bad in [
         "[[restricted]]\nfiles = []\nowners = \"/OWNERS\"\n",
         "[[restricted]]\nfiles = [\"/abs/*.sql\"]\nowners = \"/OWNERS\"\n",
-        "[[restricted]]\nfiles = [\"*.sql\"]\nowners = \"/README.md\"\n",
-        "[[restricted]]\nfiles = [\"*.sql\"]\nowners = \"../OWNERS\"\n",
+        "[[restricted]]\nfiles = [\"**/*.sql\"]\nowners = \"/README.md\"\n",
+        "[[restricted]]\nfiles = [\"**/*.sql\"]\nowners = \"../OWNERS\"\n",
     ] {
         assert!(Config::parse(bad).is_err(), "expected error for {bad}");
     }
+    let root_glob_err =
+        Config::parse("[[restricted]]\nfiles = [\"*.sql\"]\nowners = \"/OWNERS\"\n")
+            .unwrap_err()
+            .to_string();
+    assert!(root_glob_err.contains("\"**/*.sql\""), "{root_glob_err}");
 }
 
 #[test]

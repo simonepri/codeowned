@@ -352,3 +352,110 @@ fn direct_owners_skips_layer_that_only_names_author_when_self_approval_disabled(
     assert_eq!(v_self.status, OverallStatus::Approved);
     assert!(v_self.files[0].author_approved);
 }
+
+#[test]
+fn low_noparent_warning_skips_unloaded_team_from_other_rule() {
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@root1\n@root2\n");
+    files.insert_regular("unrelated/OWNERS", "set noparent\n@my-org/unloaded\n");
+    files.insert_regular("touched/OWNERS", "set noparent\n@alice\n@bob\n");
+
+    let cfg = Config::default();
+    let changed = vec!["touched/a.rs".into()];
+    let access_set = access(&["alice", "bob", "root1", "root2"]);
+    let teams = BTreeMap::new();
+
+    let v = evaluate(EvaluateInput {
+        config: &cfg,
+        files: &files,
+        changed_files: &changed,
+        pr_author: "author",
+        self_approval_allowed: true,
+        self_approval_note: None,
+        reviews: &[],
+        team_members: &teams,
+        write_access: &access_set,
+    })
+    .unwrap();
+    assert_eq!(v.status, OverallStatus::Waiting);
+    assert!(v.warnings.is_empty(), "{:?}", v.warnings);
+}
+
+#[test]
+fn team_member_without_write_access_cannot_approve_or_be_requested() {
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@my-org/devs\n");
+    let cfg = Config::default();
+    let changed = vec!["a.rs".into()];
+    let access_set = access(&["active-member"]);
+    let teams = BTreeMap::from([(
+        "my-org/devs".into(),
+        vec!["active-member".into(), "retired-member".into()],
+    )]);
+
+    let reviews = vec![ReviewInput {
+        reviewer: "retired-member".into(),
+        decision: ReviewDecision::Approved,
+        has_write_access: false,
+        files_at_commit: files_set(&["a.rs"]),
+    }];
+    let v = evaluate(EvaluateInput {
+        config: &cfg,
+        files: &files,
+        changed_files: &changed,
+        pr_author: "author",
+        self_approval_allowed: true,
+        self_approval_note: None,
+        reviews: &reviews,
+        team_members: &teams,
+        write_access: &access_set,
+    })
+    .unwrap();
+    assert_eq!(v.status, OverallStatus::Waiting);
+    assert!(v.files[0].direct_approvers.is_empty());
+    assert_eq!(v.team_requests, BTreeSet::from(["my-org/devs".into()]));
+}
+
+#[test]
+fn author_in_team_counts_as_self_approval_and_blocks_when_disabled() {
+    let mut files = OwnershipFiles::default();
+    files.insert_regular("OWNERS", "@my-org/devs\n");
+    let cfg = Config::default();
+    let changed = vec!["a.rs".into()];
+    let access_set = access(&["alice", "bob"]);
+    let teams = BTreeMap::from([("my-org/devs".into(), vec!["alice".into(), "bob".into()])]);
+
+    let allowed = evaluate(EvaluateInput {
+        config: &cfg,
+        files: &files,
+        changed_files: &changed,
+        pr_author: "alice",
+        self_approval_allowed: true,
+        self_approval_note: None,
+        reviews: &[],
+        team_members: &teams,
+        write_access: &access_set,
+    })
+    .unwrap();
+    assert_eq!(allowed.status, OverallStatus::Approved);
+    assert!(allowed.files[0].author_approved);
+
+    let blocked = evaluate(EvaluateInput {
+        config: &cfg,
+        files: &files,
+        changed_files: &changed,
+        pr_author: "alice",
+        self_approval_allowed: false,
+        self_approval_note: Some("push by another user".into()),
+        reviews: &[],
+        team_members: &teams,
+        write_access: &access_set,
+    })
+    .unwrap();
+    assert_eq!(blocked.status, OverallStatus::Waiting);
+    assert!(!blocked.files[0].author_approved);
+    assert_eq!(
+        blocked.team_requests,
+        BTreeSet::from(["my-org/devs".into()])
+    );
+}
