@@ -14,30 +14,34 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.x"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
 
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test
 
   bench:
     name: Bench
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: release
       - run: cargo test --release --test bench_3k -- --nocapture
@@ -51,11 +55,11 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: release-plz/action@v0.5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: release-plz/action@476794ede164c5137bfc3a1dc6ed3675275690f9 # v0.5.99
         with:
           command: release-pr
         env:
@@ -82,8 +86,8 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
       - name: Build and pack binary
@@ -100,7 +104,7 @@ jobs:
           else
             shasum -a 256 "dist/codeowned-${TARGET}.tar.gz" | awk '{print $1}' > "dist/codeowned-${TARGET}.tar.gz.sha256"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e8b6bfb58ed0dc250532a4f # v7.0.0
         with:
           name: dist-${{ matrix.target }}
           path: dist/
@@ -113,15 +117,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: artifacts
           merge-multiple: true
-      - name: Fill action.yml checksums and publish if version is untagged
+      - name: Fill action.yml checksums and publish if version is unreleased
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -129,32 +133,47 @@ jobs:
           set -euo pipefail
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           TAG="v${VERSION}"
-          if git rev-parse "${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists; skipping release."
+
+          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
+            SHA_X86_LINUX=$(cat artifacts/codeowned-x86_64-unknown-linux-gnu.tar.gz.sha256)
+            SHA_ARM_LINUX=$(cat artifacts/codeowned-aarch64-unknown-linux-gnu.tar.gz.sha256)
+            SHA_X86_MACOS=$(cat artifacts/codeowned-x86_64-apple-darwin.tar.gz.sha256)
+            SHA_ARM_MACOS=$(cat artifacts/codeowned-aarch64-apple-darwin.tar.gz.sha256)
+
+            sed -i "s|RELEASE_VERSION: \".*\"|RELEASE_VERSION: \"${TAG}\"|" action.yml
+            sed -i "s|SHA256_X86_64_LINUX: \".*\"|SHA256_X86_64_LINUX: \"${SHA_X86_LINUX}\"|" action.yml
+            sed -i "s|SHA256_AARCH64_LINUX: \".*\"|SHA256_AARCH64_LINUX: \"${SHA_ARM_LINUX}\"|" action.yml
+            sed -i "s|SHA256_X86_64_MACOS: \".*\"|SHA256_X86_64_MACOS: \"${SHA_X86_MACOS}\"|" action.yml
+            sed -i "s|SHA256_AARCH64_MACOS: \".*\"|SHA256_AARCH64_MACOS: \"${SHA_ARM_MACOS}\"|" action.yml
+
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add action.yml
+            git commit -m "chore: set release checksums for ${TAG}"
+            git tag "${TAG}"
+            git push origin HEAD:main "${TAG}"
+          fi
+
+          IS_DRAFT=$(gh release view "${TAG}" --json isDraft -q .isDraft 2>/dev/null || echo "missing")
+          if [ "${IS_DRAFT}" = "false" ] && curl -fsSL "https://crates.io/api/v1/crates/codeowned/${VERSION}" >/dev/null 2>&1; then
+            echo "Release ${TAG} and crate ${VERSION} already published; skipping."
             exit 0
           fi
 
-          SHA_X86_LINUX=$(cat artifacts/codeowned-x86_64-unknown-linux-gnu.tar.gz.sha256)
-          SHA_ARM_LINUX=$(cat artifacts/codeowned-aarch64-unknown-linux-gnu.tar.gz.sha256)
-          SHA_X86_MACOS=$(cat artifacts/codeowned-x86_64-apple-darwin.tar.gz.sha256)
-          SHA_ARM_MACOS=$(cat artifacts/codeowned-aarch64-apple-darwin.tar.gz.sha256)
+          if [ "${IS_DRAFT}" = "missing" ]; then
+            gh release create "${TAG}" \
+              artifacts/codeowned-*.tar.gz \
+              artifacts/codeowned-*.tar.gz.sha256 \
+              --draft --title "${TAG}" --generate-notes
+          elif [ "${IS_DRAFT}" = "true" ]; then
+            gh release upload "${TAG}" \
+              artifacts/codeowned-*.tar.gz \
+              artifacts/codeowned-*.tar.gz.sha256 \
+              --clobber
+          fi
 
-          sed -i "s|RELEASE_VERSION: \".*\"|RELEASE_VERSION: \"${TAG}\"|" action.yml
-          sed -i "s|SHA256_X86_64_LINUX: \".*\"|SHA256_X86_64_LINUX: \"${SHA_X86_LINUX}\"|" action.yml
-          sed -i "s|SHA256_AARCH64_LINUX: \".*\"|SHA256_AARCH64_LINUX: \"${SHA_ARM_LINUX}\"|" action.yml
-          sed -i "s|SHA256_X86_64_MACOS: \".*\"|SHA256_X86_64_MACOS: \"${SHA_X86_MACOS}\"|" action.yml
-          sed -i "s|SHA256_AARCH64_MACOS: \".*\"|SHA256_AARCH64_MACOS: \"${SHA_ARM_MACOS}\"|" action.yml
+          if ! curl -fsSL "https://crates.io/api/v1/crates/codeowned/${VERSION}" >/dev/null 2>&1; then
+            cargo publish --locked
+          fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add action.yml
-          git commit -m "chore: set release checksums for ${TAG}"
-          git tag "${TAG}"
-          git push origin HEAD:main "${TAG}"
-
-          gh release create "${TAG}" \
-            artifacts/codeowned-*.tar.gz \
-            artifacts/codeowned-*.tar.gz.sha256 \
-            --draft --title "${TAG}" --generate-notes
-          cargo publish --locked
           gh release edit "${TAG}" --draft=false

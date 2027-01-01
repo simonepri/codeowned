@@ -24,12 +24,13 @@ per-file BUILD=@bob,@carol
   - `file:<path>`: imports global owners (and their transitive global owners) only. Ignores `per-file` rules and `set noparent` in the target file.
   - `include <path>`: imports global owners, `per-file` rules, and `set noparent`.
   - Imported files must be named `OWNERS`, `<PREFIX>_OWNERS`, or `OWNERS_<suffix>`. Paths starting with `/` are relative to the repository root; relative paths resolve against the importing file's directory and must not escape the repository with `..`.
+  - **Import trust:** importing an `OWNERS` file delegates approval authority to whoever can approve changes to that target file. Keep imported files under `set noparent` or trusted folder owners so a less-privileged path cannot escalate permissions by editing the import target.
 - **`per-file <globs>=<action>`:**
-  - `<globs>` is a comma-separated list of Java NIO globs (`*` stops at `/`, `**` crosses `/`, `{a,b}`, `[...]`, `[!...]`, `\`). Spaces around commas are trimmed, and every glob is matched as `{**/,}<glob>` relative to the `OWNERS` file's directory.
+  - `<globs>` is a comma-separated list of Java NIO globs (`*` stops at `/`, `**` crosses `/`, `{a,b}`, `[...]`, `[!...]`, `\`). Spaces around commas are trimmed, and every glob is matched as `{**/,}<glob>` relative to the `OWNERS` file's directory. A leading `/` is rejected, and bare `*` patterns without `/` only match inside that directory (`**/foo` or `**/*.sql`).
   - `<action>` may be a comma-separated list of owners, `*`, `set noparent`, or `file:<path>`. `include` is not allowed in `per-file` rules.
   - Matching `per-file ...=set noparent` drops folder owners and parent directories for matching files, while sibling matching `per-file` rules still add.
 
-One invalid line fails the entire `OWNERS` file with file name and line number.
+One invalid line fails the entire `OWNERS` file with file name and line number. Every non-empty `OWNERS` file must contain at least one rule.
 
 ### `set noparent` safeguards
 
@@ -42,7 +43,6 @@ One invalid line fails the entire `OWNERS` file with file name and line number.
 `owners.toml` lives at the repository root. Unknown keys are errors.
 
 ```toml
-identity = "github"                 # "github" (default) or "email"
 default_domain = "example.com"      # expands bob@ to bob@example.com
 unowned = "allow"                   # "allow" (default) or "deny"
 self_approval = true                # author who owns a file satisfies it (default: true)
@@ -57,11 +57,15 @@ owners = "/owners/DATABASE_OWNERS"  # OWNERS file naming the required owners
 bob = "bob-gh"                      # maps email local-part (under default_domain) or full email
 ```
 
+Any email owner ref that cannot be mapped to a GitHub handle via `[identities]` is rejected by `codeowned lint` and `codeowned check`.
+
 ### Restrictions
 
 When a file matches a `[[restricted]]` entry in `owners.toml`, normal `OWNERS` inheritance and `per-file` rules are ignored for that file; only the listed restricted owners count as direct owners. Overlapping `[[restricted]]` entries that match the same file are rejected rather than letting one silently win.
 
-Unlike `OWNERS` globs (which follow Gerrit's Java NIO behavior), `[[restricted]]` `files` patterns treat `**/` as zero or more directories so `src/product/**/*.sql` also protects `src/product/a.sql`.
+Make sure the directory holding each `owners` target (such as `/owners/` in the example above) is itself tightly owned. Whoever can edit the `owners` target file controls who can approve restricted paths.
+
+Unlike `OWNERS` globs (which follow Gerrit's Java NIO behavior), `[[restricted]]` `files` patterns treat `**/` as zero or more directories so `src/product/**/*.sql` also protects `src/product/a.sql`, while bare patterns like `"*.sql"` (without `/` and not `"**"`) are rejected because they only match in the repository root.
 
 ### Adoption defaults
 
