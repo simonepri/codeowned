@@ -1,0 +1,164 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.x"
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test
+
+  bench:
+    name: Bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: release
+      - run: cargo test --release --test bench_3k -- --nocapture
+
+  release-pr:
+    name: Release PR
+    runs-on: ubuntu-latest
+    needs: [lint, test, bench]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: release-plz/action@476794ede164c5137bfc3a1dc6ed3675275690f9 # v0.5.99
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  binaries:
+    name: Binaries ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    needs: [lint, test, bench]
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.ref == 'refs/heads/main' && github.event_name == 'push')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build and pack binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${TARGET}"
+          mkdir -p dist
+          tar -czf "dist/codeowned-${TARGET}.tar.gz" license NOTICE -C "target/${TARGET}/release" codeowned
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "dist/codeowned-${TARGET}.tar.gz" | awk '{print $1}' > "dist/codeowned-${TARGET}.tar.gz.sha256"
+          else
+            shasum -a 256 "dist/codeowned-${TARGET}.tar.gz" | awk '{print $1}' > "dist/codeowned-${TARGET}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+
+  publish-release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    needs: [binaries, release-pr]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && !github.event.repository.private
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          # Outside the checkout, because `cargo publish` refuses to run with extra files in it.
+          path: ${{ runner.temp }}/artifacts
+          merge-multiple: true
+      # The tag points to a commit that only adds the checksums to action.yml. It is never
+      # pushed to main, which is protected.
+      - name: Publish this version unless it is already released
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          TAG="v${VERSION}"
+
+          if [ "$(gh release view "${TAG}" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
+            echo "${TAG} is already released."
+            exit 0
+          fi
+          if ! curl -fsSL -A codeowned-ci "https://crates.io/api/v1/crates/codeowned/${VERSION}" >/dev/null 2>&1; then
+            cargo publish --locked
+          fi
+
+          fill() { sed -i "s|$1: \"\"|$1: \"$2\"|" action.yml; }
+          sha() { cat "${RUNNER_TEMP}/artifacts/codeowned-$1.tar.gz.sha256"; }
+          fill RELEASE_VERSION "${TAG}"
+          fill SHA256_X86_64_LINUX "$(sha x86_64-unknown-linux-gnu)"
+          fill SHA256_AARCH64_LINUX "$(sha aarch64-unknown-linux-gnu)"
+          fill SHA256_X86_64_MACOS "$(sha x86_64-apple-darwin)"
+          fill SHA256_AARCH64_MACOS "$(sha aarch64-apple-darwin)"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: set release checksums for ${TAG}" action.yml
+          # An earlier attempt may have left a tag or a draft behind, with other checksums.
+          gh release delete "${TAG}" --yes 2>/dev/null || true
+          git tag --force "${TAG}"
+          git push --force origin "refs/tags/${TAG}"
+          gh release create "${TAG}" "${RUNNER_TEMP}"/artifacts/codeowned-* \
+            --verify-tag --title "${TAG}" --generate-notes
