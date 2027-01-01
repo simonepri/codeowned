@@ -1,0 +1,19 @@
+[package]
+name = "codeowned"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+description = "Google-style OWNERS files for GitHub pull requests"
+keywords = ["owners", "codeowners", "github", "monorepo", "review"]
+categories = ["development-tools", "command-line-utilities"]
+license = "Apache-2.0"
+readme = "readme.md"
+repository = "https://github.com/simonepri/codeowned"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+
+[dev-dependencies]
+yare = "3"

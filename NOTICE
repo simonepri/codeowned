@@ -1,0 +1,12 @@
+codeowned
+Copyright 2027 Simone Primarosa
+
+This product includes software derived from Gerrit Code Review's code-owners plugin:
+Copyright (C) 2020 The Android Open Source Project
+Licensed under the Apache License, Version 2.0.
+https://gerrit.googlesource.com/plugins/code-owners
+
+Ported and modified components:
+- src/core/owners_file.rs (from FindOwnersCodeOwnerConfigParser.java)
+- src/core/glob.rs (from GlobMatcher.java and FindOwnersGlobMatcher.java)
+- src/core/ownership.rs (from PathCodeOwners.java and CodeOwnerConfigHierarchy.java)
