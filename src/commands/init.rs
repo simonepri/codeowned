@@ -7,10 +7,12 @@ use clap::{Args, ValueEnum};
 
 use crate::git::{find_repo_root, list_tracked_files};
 use crate::migrate::{
-    compare_approvers, convert_from_codeowners, convert_from_codeowners_plus, write_generated_files,
+    compare_approvers, convert_from_codeowners, convert_from_codeowners_plus,
+    format_comparison_report, write_generated_files,
 };
 use crate::templates;
 
+/// CLI arguments for `codeowned init`.
 #[derive(Args)]
 pub struct InitArgs {
     /// Convert existing rules from another tool.
@@ -27,6 +29,7 @@ pub enum MigrationSource {
     CodeownersPlus,
 }
 
+/// Scaffolds starter `owners.toml`/`OWNERS`/workflows or migrates from an existing tool.
 pub fn run(args: InitArgs) -> Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let repo_root = find_repo_root(&cwd)?;
@@ -35,29 +38,16 @@ pub fn run(args: InitArgs) -> Result<ExitCode> {
     };
 
     let tracked = list_tracked_files(&repo_root)?;
-    let m = match source {
+    let migration = match source {
         MigrationSource::Codeowners => convert_from_codeowners(&repo_root, &tracked)?,
         MigrationSource::CodeownersPlus => convert_from_codeowners_plus(&repo_root, &tracked)?,
     };
-    let (same, more, fewer) = compare_approvers(&tracked, &m)?;
-    write_generated_files(&repo_root, &m, args.force)?;
-    for w in &m.warnings {
-        eprintln!("warning: {w}");
+    let summary = compare_approvers(&tracked, &migration)?;
+    write_generated_files(&repo_root, &migration, args.force)?;
+    for warning in &migration.warnings {
+        eprintln!("warning: {warning}");
     }
-    println!("{same:>6} files: same approvers");
-    println!("{:>6} files: more people can approve", more.len());
-    println!("{:>6} files: fewer people can approve", fewer.len());
-    for (title, lines) in [
-        ("More people can approve:", &more),
-        ("Fewer people can approve:", &fewer),
-    ] {
-        if !lines.is_empty() {
-            println!("\n{title}");
-            for l in lines {
-                println!("  {l}");
-            }
-        }
-    }
+    print!("{}", format_comparison_report(&summary));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -72,18 +62,22 @@ fn init_fresh(repo_root: &Path, force: bool) -> Result<ExitCode> {
         ),
     ];
     for (rel, _) in &files {
-        let p = repo_root.join(rel);
-        if p.exists() && !force {
-            bail!("{} already exists (pass --force to overwrite)", p.display());
+        let path = repo_root.join(rel);
+        if path.exists() && !force {
+            bail!(
+                "{} already exists (pass --force to overwrite)",
+                path.display()
+            );
         }
     }
     for (rel, content) in &files {
-        let p = repo_root.join(rel);
-        if let Some(parent) = p.parent() {
+        let path = repo_root.join(rel);
+        if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&p, content)?;
+        fs::write(&path, content)?;
         println!("created {rel}");
     }
+    println!("next: add at least one owner to OWNERS, then run `codeowned lint`");
     Ok(ExitCode::SUCCESS)
 }

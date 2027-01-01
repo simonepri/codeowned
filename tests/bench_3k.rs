@@ -74,3 +74,59 @@ fn benchmark_3000_changed_files_under_one_second() {
         elapsed
     );
 }
+
+#[test]
+fn benchmark_22000_files_migration_comparison_under_two_seconds() {
+    use codeowned::migrate::{
+        compare_approvers, convert_from_codeowners_plus, format_comparison_report,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("codeowners.toml"),
+        "ignore = [\"vendor\", \"third_party\"]\nallow_self_approval = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".codeowners"),
+        "* @root\n*.md @docs\n&*.lock @sec\n",
+    )
+    .unwrap();
+
+    let mut tracked = Vec::with_capacity(22_000);
+    for dir in 0..100 {
+        let dir_path = root.join(format!("pkg_{dir}"));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        std::fs::write(
+            dir_path.join(".codeowners"),
+            format!("* @owner{dir}\n*.rs @rust{dir}\n/exact.json @cfg{dir}\n"),
+        )
+        .unwrap();
+    }
+    for i in 0..22_000 {
+        let dir = i % 100;
+        let name = match i % 5 {
+            0 => format!("pkg_{dir}/sub_{}/file_{i}.rs", i % 10),
+            1 => format!("pkg_{dir}/exact.json"),
+            2 => format!("pkg_{dir}/doc_{i}.md"),
+            3 => format!("vendor/dep_{i}.c"),
+            _ => format!("pkg_{dir}/misc_{i}.txt"),
+        };
+        tracked.push(name);
+    }
+
+    let start = Instant::now();
+    let migration = convert_from_codeowners_plus(root, &tracked).unwrap();
+    let report = compare_approvers(&tracked, &migration).unwrap();
+    let text = format_comparison_report(&report);
+    let elapsed = start.elapsed();
+
+    println!("22000-file migration comparison took {:?}", elapsed);
+    assert!(!text.is_empty());
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "22000-file migration comparison took {:?}, expected < 2s",
+        elapsed
+    );
+}
