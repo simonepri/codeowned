@@ -1,0 +1,30 @@
+[package]
+name = "codeowned"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+description = "Google-style OWNERS files for GitHub pull requests"
+keywords = ["owners", "codeowners", "github", "monorepo", "review"]
+categories = ["development-tools", "command-line-utilities"]
+license = "Apache-2.0"
+readme = "readme.md"
+repository = "https://github.com/simonepri/codeowned"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = "0.8"
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+insta = { version = "1", features = ["yaml"] }
+yare = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
