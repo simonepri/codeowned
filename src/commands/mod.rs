@@ -1,3 +1,4 @@
+pub mod lint;
 pub mod who;
 
 use std::process::ExitCode;
@@ -15,6 +16,8 @@ struct Cli {
 enum Command {
     /// Show who can approve a file.
     Who(who::WhoArgs),
+    /// Validate OWNERS files and config.
+    Lint(lint::LintArgs),
 }
 
 pub fn run() -> ExitCode {
@@ -31,5 +34,6 @@ pub fn run() -> ExitCode {
 fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
         Command::Who(args) => who::run(args),
+        Command::Lint(args) => lint::run(args),
     }
 }
