@@ -1,0 +1,24 @@
+query ($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(
+        last: 100
+        itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]
+      ) {
+        pageInfo {
+          hasPreviousPage
+        }
+        nodes {
+          ... on BaseRefChangedEvent {
+            at: createdAt
+            previousRefName
+          }
+          ... on AutomaticBaseChangeSucceededEvent {
+            at: createdAt
+            oldBase
+          }
+        }
+      }
+    }
+  }
+}
