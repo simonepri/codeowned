@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 use anyhow::{bail, Context, Result};
 use tempfile::TempDir;
@@ -353,7 +354,9 @@ fn run_git(dir: &Path, args: &[&str], stdin: Option<&[u8]>, auth: Option<&str>) 
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LITERAL_PATHSPECS", "1");
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        // Asking whether an object exists must not download it, one request per object.
+        .env("GIT_NO_LAZY_FETCH", "1");
     if let Some(header) = auth {
         cmd.env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")
@@ -364,12 +367,17 @@ fn run_git(dir: &Path, args: &[&str], stdin: Option<&[u8]>, auth: Option<&str>) 
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
-        child
-            .stdin
-            .take()
-            .context("missing stdin")?
-            .write_all(input)?;
-        child.wait_with_output()?
+        let mut pipe = child.stdin.take().context("missing stdin")?;
+        // Write while reading the output. Otherwise both sides wait forever once the pipes fill up.
+        thread::scope(|scope| {
+            let writer = scope.spawn(move || pipe.write_all(input));
+            let output = child.wait_with_output()?;
+            // If Git failed early, its own error says more than the broken pipe.
+            if output.status.success() {
+                writer.join().unwrap()?;
+            }
+            anyhow::Ok(output)
+        })?
     } else {
         cmd.output()?
     };

@@ -1435,6 +1435,35 @@ fn retargeting_one_of_two_prs_mid_run_never_turns_the_commit_green() {
 }
 
 #[test]
+fn thousands_of_owners_files_are_downloaded_together() {
+    let repo = TestRepo::new();
+    for folder in 0..4000 {
+        repo.write(&format!("{folder}/OWNERS"), &format!("@owner{folder}\n"));
+    }
+    repo.write("file.rs", "v1\n");
+    let base_sha = repo.commit("base");
+    repo.checkout_new("feature");
+    repo.write("file.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let mock = MockGitHub::start(&repo.path, base_state(&base_sha, &head_sha, &["author"]));
+    let out_dir = TempDir::new().unwrap();
+    let trace = out_dir.path().join("trace");
+    CargoCmd::cargo_bin("codeowned")
+        .unwrap()
+        .args(["check", "--repo", "my-org/repo", "--pr", "42"])
+        .env("GITHUB_TOKEN", "test-token")
+        .env("GITHUB_API_URL", &mock.base_url)
+        .env("GITHUB_SERVER_URL", &repo.server_url)
+        .env("GIT_TRACE", &trace)
+        .assert()
+        .success();
+    let trace = fs::read_to_string(trace).unwrap();
+    let downloads = trace.matches("built-in: git fetch").count();
+    assert_eq!(downloads, 2, "one for commits and one for files");
+}
+
+#[test]
 fn owners_file_that_is_not_utf8_fails_the_check() {
     let repo = TestRepo::new();
     fs::write(repo.path.join("OWNERS"), b"@alice\n# caf\xe9\n").unwrap();
