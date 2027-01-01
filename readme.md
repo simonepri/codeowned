@@ -9,7 +9,9 @@
 <p align="center">
   <strong>Google-style <code>OWNERS</code> files for GitHub pull requests.</strong>
   <br/>
-  <sub>Every file has an owner. Every change gets their approval.</sub>
+  <sub>
+    Open-source implementation of the <a href="https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files">OWNERS files</a> used by Google, Chromium and Android.
+  </sub>
 </p>
 <p align="center">
   <a href="https://crates.io/crates/codeowned"><img src="https://img.shields.io/crates/v/codeowned.svg" alt="crates.io" /></a>
