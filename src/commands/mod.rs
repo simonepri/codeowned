@@ -1,3 +1,5 @@
+pub mod check;
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -12,7 +14,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Check ownership approvals on a pull request.
-    Check,
+    Check(check::CheckArgs),
     /// Show who can approve a file.
     Who,
     /// Validate OWNERS files and config.
@@ -34,7 +36,8 @@ pub fn run() -> ExitCode {
 
 fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
-        Command::Check | Command::Who | Command::Lint | Command::Init => {
+        Command::Check(args) => check::run(args),
+        Command::Who | Command::Lint | Command::Init => {
             anyhow::bail!("not implemented yet");
         }
     }
