@@ -11,10 +11,15 @@ use ureq::Agent;
 use crate::core::config::Config;
 use crate::core::verdict::ReviewDecision;
 
-fn deserialize_lc<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+fn deserialize_lowercase<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
     String::deserialize(d).map(|s| s.to_ascii_lowercase())
 }
 
+fn default_open_state() -> String {
+    "open".into()
+}
+
+/// Blocking GitHub REST API client with retry and `Link` origin checks.
 #[derive(Clone)]
 pub struct GitHubClient {
     api_url: String,
@@ -22,9 +27,12 @@ pub struct GitHubClient {
     agent: Agent,
 }
 
-#[derive(Debug, Deserialize)]
+/// Minimal GitHub pull request payload returned by REST endpoints.
+#[derive(Debug, Clone, Deserialize)]
 pub struct PullRequest {
     pub number: u64,
+    #[serde(default = "default_open_state")]
+    pub state: String,
     #[serde(default)]
     pub draft: bool,
     pub user: GhUser,
@@ -36,19 +44,22 @@ pub struct PullRequest {
     pub requested_teams: Vec<GhTeam>,
 }
 
-#[derive(Debug, Deserialize)]
+/// GitHub user account with lowercased login.
+#[derive(Debug, Clone, Deserialize)]
 pub struct GhUser {
-    #[serde(deserialize_with = "deserialize_lc")]
+    #[serde(deserialize_with = "deserialize_lowercase")]
     pub login: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// GitHub team reference with lowercased slug.
+#[derive(Debug, Clone, Deserialize)]
 pub struct GhTeam {
-    #[serde(deserialize_with = "deserialize_lc")]
+    #[serde(deserialize_with = "deserialize_lowercase")]
     pub slug: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// Branch ref and head/base commit metadata on a [`PullRequest`].
+#[derive(Debug, Clone, Deserialize)]
 pub struct GitRef {
     #[serde(rename = "ref")]
     pub ref_name: String,
@@ -56,6 +67,7 @@ pub struct GitRef {
     pub repo: Option<Value>,
 }
 
+/// GitHub pull request review entry.
 #[derive(Debug, Deserialize)]
 pub struct GhReview {
     pub user: Option<GhUser>,
@@ -78,16 +90,16 @@ impl GhReview {
 impl GitHubClient {
     pub fn new(api_url: Option<String>, token: String) -> Self {
         let base = api_url
-            .filter(|s| !s.trim().is_empty())
+            .filter(|url| !url.trim().is_empty())
             .unwrap_or_else(|| "https://api.github.com".into());
-        let cfg = Agent::config_builder()
+        let config = Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
         Self {
             api_url: base.trim_end_matches('/').into(),
             token,
-            agent: Agent::new_with_config(cfg),
+            agent: Agent::new_with_config(config),
         }
     }
 
@@ -95,6 +107,7 @@ impl GitHubClient {
         self.get(&format!("/repos/{repo}/pulls/{pr_number}"))
     }
 
+    /// Lists open PRs whose head matches `owner:branch` and `sha`.
     pub fn find_open_prs_for_commit(
         &self,
         repo: &str,
@@ -105,38 +118,60 @@ impl GitHubClient {
         let head = format!("{}:{}", pct_encode(owner), pct_encode(branch));
         let mut prs: Vec<PullRequest> =
             self.get_all(&format!("/repos/{repo}/pulls?state=open&head={head}"))?;
-        prs.retain(|p| p.head.sha == sha);
+        prs.retain(|pr| pr.state == "open" && pr.head.sha == sha);
+        Ok(prs)
+    }
+
+    /// Lists open PRs associated with commit `sha` via `/commits/{sha}/pulls`.
+    /// Returns an empty list if GitHub returns 404 or 422 (e.g. fork commits).
+    pub fn list_commit_prs(&self, repo: &str, sha: &str) -> Result<Vec<PullRequest>> {
+        let path = format!("/repos/{repo}/commits/{sha}/pulls?per_page=100");
+        let mut prs = Vec::new();
+        let mut next = Some(path);
+        while let Some(target) = next {
+            let (status, link, body) = self.http("GET", &target, None)?;
+            if matches!(status, 404 | 422) {
+                return Ok(Vec::new());
+            }
+            check_status(status, &body, &target)?;
+            prs.extend(serde_json::from_str::<Vec<PullRequest>>(&body)?);
+            next = link;
+        }
+        prs.retain(|pr| pr.state == "open" && pr.head.sha == sha);
         Ok(prs)
     }
 
     pub fn get_branch(&self, repo: &str, branch: &str) -> Result<(bool, String)> {
-        let v: Value = self.get(&format!("/repos/{repo}/branches/{}", pct_encode(branch)))?;
-        let sha = v["commit"]["sha"]
+        let payload: Value = self.get(&format!("/repos/{repo}/branches/{}", pct_encode(branch)))?;
+        let sha = payload["commit"]["sha"]
             .as_str()
             .context("branch missing commit.sha")?
             .into();
-        Ok((v["protected"].as_bool().unwrap_or(false), sha))
+        Ok((payload["protected"].as_bool().unwrap_or(false), sha))
     }
 
+    /// Requests the merge base between `base` and `head` without downloading file diffs.
     pub fn compare_merge_base(&self, repo: &str, base: &str, head: &str) -> Result<Option<String>> {
-        let path = format!("/repos/{repo}/compare/{base}...{head}");
-        let (st, _, body) = self.http("GET", &path, None)?;
-        if st == 404 {
+        let path = format!("/repos/{repo}/compare/{base}...{head}?per_page=1&page=2");
+        let (status, _, body) = self.http("GET", &path, None)?;
+        if status == 404 {
             return Ok(None);
         }
-        check(st, &body, "compare")?;
-        let v: Value = serde_json::from_str(&body)?;
-        Ok(v["merge_base_commit"]["sha"].as_str().map(str::to_string))
+        check_status(status, &body, "compare")?;
+        let payload: Value = serde_json::from_str(&body)?;
+        Ok(payload["merge_base_commit"]["sha"]
+            .as_str()
+            .map(str::to_string))
     }
 
-    pub fn list_reviews(&self, repo: &str, pr: u64) -> Result<Vec<GhReview>> {
-        self.get_all(&format!("/repos/{repo}/pulls/{pr}/reviews"))
+    pub fn list_reviews(&self, repo: &str, pr_number: u64) -> Result<Vec<GhReview>> {
+        self.get_all(&format!("/repos/{repo}/pulls/{pr_number}/reviews"))
     }
 
     pub fn list_write_collaborators(&self, repo: &str) -> Result<HashSet<String>> {
         let users: Vec<GhUser> =
             self.get_all(&format!("/repos/{repo}/collaborators?permission=push"))?;
-        Ok(users.into_iter().map(|u| u.login).collect())
+        Ok(users.into_iter().map(|user| user.login).collect())
     }
 
     pub fn list_team_members(&self, org: &str, slug: &str) -> Result<Vec<String>> {
@@ -148,53 +183,62 @@ impl GitHubClient {
         let users: Vec<GhUser> = self
             .get_all(&path)
             .with_context(|| format!("team @{org}/{slug}"))?;
-        Ok(users.into_iter().map(|u| u.login).collect())
+        Ok(users.into_iter().map(|user| user.login).collect())
     }
 
-    /// Reads push activity newest-first until `branch_creation`, retrying ~5 s on lag.
+    /// Reads push activity newest-first until `branch_creation`, retrying ~5 s on API lag.
     pub fn verify_branch_pushers(
         &self,
         head_repo: &str,
         branch: &str,
         head_sha: &str,
         pr_author: &str,
-        cfg: &Config,
+        config: &Config,
     ) -> Result<(bool, Option<String>)> {
-        let delays = [500u64, 1000, 1000, 1000, 1500];
+        let delays_ms = [500u64, 1000, 1000, 1000, 1500];
         let full_ref = format!("refs/heads/{branch}");
         let start = format!(
             "/repos/{head_repo}/activity?ref={}&per_page=100",
             pct_encode(&full_ref)
         );
-        for (idx, delay) in delays.iter().enumerate() {
-            let (mut items, mut next) = (Vec::new(), Some(start.clone()));
-            while let Some(url) = next {
-                let (st, link, body) = self.http("GET", &url, None)?;
-                if matches!(st, 403 | 404 | 422) {
-                    return Ok((
-                        false,
-                        Some(format!(
-                            "could not read branch push activity (HTTP {st}: {body})"
-                        )),
-                    ));
+        for (attempt, delay) in delays_ms.iter().enumerate() {
+            match self.fetch_activity_until_creation(&start)? {
+                Err(reason) => return Ok((false, Some(reason))),
+                Ok(events) => {
+                    let head_matches =
+                        events.first().and_then(|event| event["after"].as_str()) == Some(head_sha);
+                    if head_matches || attempt + 1 == delays_ms.len() {
+                        return Ok(check_push_events(&events, head_sha, pr_author, config));
+                    }
+                    thread::sleep(Duration::from_millis(*delay));
                 }
-                check(st, &body, "activity")?;
-                let page: Vec<Value> = serde_json::from_str(&body)?;
-                next = if page.iter().any(|e| e["activity_type"] == "branch_creation") {
-                    None
-                } else {
-                    link
-                };
-                items.extend(page);
             }
-            if items.first().and_then(|e| e["after"].as_str()) == Some(head_sha)
-                || idx + 1 == delays.len()
-            {
-                return Ok(check_push_events(&items, head_sha, pr_author, cfg));
-            }
-            thread::sleep(Duration::from_millis(*delay));
         }
         unreachable!()
+    }
+
+    fn fetch_activity_until_creation(
+        &self,
+        start_path: &str,
+    ) -> Result<std::result::Result<Vec<Value>, String>> {
+        let mut events = Vec::new();
+        let mut next_url = Some(start_path.to_string());
+        while let Some(url) = next_url {
+            let (status, link, body) = self.http("GET", &url, None)?;
+            if matches!(status, 403 | 404 | 422) {
+                return Ok(Err(format!(
+                    "could not read branch push activity (HTTP {status}: {body})"
+                )));
+            }
+            check_status(status, &body, "activity")?;
+            let page: Vec<Value> = serde_json::from_str(&body)?;
+            let saw_creation = page
+                .iter()
+                .any(|event| event["activity_type"] == "branch_creation");
+            next_url = if saw_creation { None } else { link };
+            events.extend(page);
+        }
+        Ok(Ok(events))
     }
 
     pub fn post_status(
@@ -202,78 +246,89 @@ impl GitHubClient {
         repo: &str,
         sha: &str,
         state: &str,
-        ctx: &str,
-        desc: &str,
+        context: &str,
+        description: &str,
     ) -> Result<()> {
-        let payload = json!({ "state": state, "context": ctx, "description": desc }).to_string();
-        let (st, _, resp) = self.http(
+        let payload = json!({ "state": state, "context": context, "description": description });
+        let (status, _, response) = self.http(
             "POST",
             &format!("/repos/{repo}/statuses/{sha}"),
-            Some(&payload),
+            Some(&payload.to_string()),
         )?;
-        check(st, &resp, "post status")
+        check_status(status, &response, "post status")
     }
 
-    pub fn upsert_comment(&self, repo: &str, pr: u64, marker: &str, body: &str) -> Result<()> {
-        let me = self.get::<GhUser>("/user").ok().map(|u| u.login);
-        let comments: Vec<Value> = self.get_all(&format!("/repos/{repo}/issues/{pr}/comments"))?;
+    pub fn upsert_comment(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        marker: &str,
+        body: &str,
+    ) -> Result<()> {
+        let token_login = self.get::<GhUser>("/user").ok().map(|user| user.login);
+        let comments: Vec<Value> =
+            self.get_all(&format!("/repos/{repo}/issues/{pr_number}/comments"))?;
         let payload = json!({ "body": body }).to_string();
-        for c in comments.iter().rev() {
-            if !c["body"].as_str().is_some_and(|b| b.contains(marker)) {
+        for comment in comments.iter().rev() {
+            if !comment["body"]
+                .as_str()
+                .is_some_and(|text| text.contains(marker))
+            {
                 continue;
             }
-            let ours = match &me {
-                Some(login) => c["user"]["login"]
+            let is_ours = match &token_login {
+                Some(login) => comment["user"]["login"]
                     .as_str()
-                    .is_some_and(|l| l.eq_ignore_ascii_case(login)),
-                None => !c["performed_via_github_app"].is_null(),
+                    .is_some_and(|author| author.eq_ignore_ascii_case(login)),
+                None => !comment["performed_via_github_app"].is_null(),
             };
-            if ours {
-                if let Some(id) = c["id"].as_u64() {
-                    let path = format!("/repos/{repo}/issues/comments/{id}");
-                    let (st, _, resp) = self.http("PATCH", &path, Some(&payload))?;
-                    if st < 400 {
+            if is_ours {
+                if let Some(comment_id) = comment["id"].as_u64() {
+                    let path = format!("/repos/{repo}/issues/comments/{comment_id}");
+                    let (status, _, response) = self.http("PATCH", &path, Some(&payload))?;
+                    if status < 400 {
                         return Ok(());
                     }
-                    if !matches!(st, 403 | 404) {
-                        bail!("update PR comment ({st}): {resp}");
+                    if !matches!(status, 403 | 404) {
+                        bail!("update PR comment ({status}): {response}");
                     }
                 }
             }
         }
-        let path = format!("/repos/{repo}/issues/{pr}/comments");
-        let (st, _, resp) = self.http("POST", &path, Some(&payload))?;
-        check(st, &resp, "create comment")
+        let path = format!("/repos/{repo}/issues/{pr_number}/comments");
+        let (status, _, response) = self.http("POST", &path, Some(&payload))?;
+        check_status(status, &response, "create comment")
     }
 
     pub fn request_reviewers(
         &self,
         repo: &str,
-        pr: u64,
+        pr_number: u64,
         users: &[String],
         teams: &[String],
     ) -> Result<()> {
         if users.is_empty() && teams.is_empty() {
             return Ok(());
         }
-        let path = format!("/repos/{repo}/pulls/{pr}/requested_reviewers");
+        let path = format!("/repos/{repo}/pulls/{pr_number}/requested_reviewers");
         let body = json!({ "reviewers": users, "team_reviewers": teams }).to_string();
-        let (st, _, resp) = self.http("POST", &path, Some(&body))?;
-        check(st, &resp, "request reviewers")
+        let (status, _, response) = self.http("POST", &path, Some(&body))?;
+        check_status(status, &response, "request reviewers")
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let (st, _, body) = self.http("GET", path, None)?;
-        check(st, &body, path)?;
+        let (status, _, body) = self.http("GET", path, None)?;
+        check_status(status, &body, path)?;
         Ok(serde_json::from_str(&body)?)
     }
 
     fn get_all<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
-        let sep = if path.contains('?') { '&' } else { '?' };
-        let (mut next, mut items) = (Some(format!("{path}{sep}per_page=100")), Vec::new());
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut next = Some(format!("{path}{separator}per_page=100"));
+        let mut items = Vec::new();
         while let Some(url) = next {
-            let (st, link, body) = self.http("GET", &url, None)?;
-            check(st, &body, path)?;
+            let (status, link, body) = self.http("GET", &url, None)?;
+            check_status(status, &body, path)?;
             items.extend(serde_json::from_str::<Vec<T>>(&body)?);
             next = link;
         }
@@ -286,61 +341,81 @@ impl GitHubClient {
         target: &str,
         body: Option<&str>,
     ) -> Result<(u16, Option<String>, String)> {
-        let url = if target.starts_with("http") {
-            target.into()
-        } else {
+        let url = if target.starts_with('/') {
             format!("{}{target}", self.api_url)
+        } else {
+            self.validate_link_url(target)?;
+            target.to_string()
         };
         for attempt in 1..=4 {
-            let mut b = ureq::http::Request::builder()
-                .method(method)
-                .uri(&url)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "codeowned")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-            if !self.token.is_empty() {
-                b = b.header("Authorization", format!("Bearer {}", self.token));
-            }
-            let res = if let Some(json_str) = body {
-                self.agent.run(
-                    b.header("Content-Type", "application/json")
-                        .body(json_str)?,
-                )
-            } else {
-                self.agent.run(b.body(())?)
-            };
-            match res {
-                Ok(mut resp) => {
-                    let st = resp.status().as_u16();
-                    let hdr = |n: &str| {
-                        resp.headers()
-                            .get(n)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string)
-                    };
-                    let link = parse_next_link(hdr("link").as_deref());
-                    let wait = hdr("retry-after").and_then(|v| v.parse::<u64>().ok());
-                    let rl0 = hdr("x-ratelimit-remaining").as_deref() == Some("0");
-                    let text = resp.body_mut().read_to_string()?;
-                    let sec = text.to_ascii_lowercase().contains("secondary rate limit");
-                    let retry =
-                        st >= 500 || st == 429 || (st == 403 && (wait.is_some() || rl0 || sec));
-                    if retry && attempt <= 3 {
-                        let d = wait
-                            .map(|s| Duration::from_secs(s.min(5)))
+            match self.send_once(method, &url, body)? {
+                Ok(mut response) => {
+                    let status = response.status().as_u16();
+                    let next_link = parse_validated_link(
+                        &self.api_url,
+                        header_str(&response, "link").as_deref(),
+                    )?;
+                    let retry_after =
+                        header_str(&response, "retry-after").and_then(|v| v.parse::<u64>().ok());
+                    let rate_zero =
+                        header_str(&response, "x-ratelimit-remaining").as_deref() == Some("0");
+                    let text = response.body_mut().read_to_string()?;
+                    let secondary = text.to_ascii_lowercase().contains("secondary rate limit");
+                    let should_retry = status >= 500
+                        || status == 429
+                        || (status == 403 && (retry_after.is_some() || rate_zero || secondary));
+                    if should_retry && attempt <= 3 {
+                        let wait = retry_after
+                            .map(|secs| Duration::from_secs(secs.min(5)))
                             .unwrap_or_else(|| Duration::from_millis(250 << (attempt - 1)));
-                        thread::sleep(d);
+                        thread::sleep(wait);
                         continue;
                     }
-                    return Ok((st, link, text));
+                    return Ok((status, next_link, text));
                 }
                 Err(_) if attempt <= 3 => {
                     thread::sleep(Duration::from_millis(250 << (attempt - 1)))
                 }
-                Err(e) => return Err(e.into()),
+                Err(err) => return Err(err.into()),
             }
         }
         unreachable!()
+    }
+
+    fn validate_link_url(&self, url: &str) -> Result<()> {
+        let same_origin = url == self.api_url
+            || url.starts_with(&format!("{}/", self.api_url))
+            || url.starts_with(&format!("{}?", self.api_url));
+        if !same_origin {
+            bail!("refusing to follow Link URL outside API base: {url}");
+        }
+        Ok(())
+    }
+
+    fn send_once(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+    ) -> Result<std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>> {
+        let mut builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "codeowned")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if !self.token.is_empty() {
+            builder = builder.header("Authorization", format!("Bearer {}", self.token));
+        }
+        Ok(if let Some(payload) = body {
+            self.agent.run(
+                builder
+                    .header("Content-Type", "application/json")
+                    .body(payload)?,
+            )
+        } else {
+            self.agent.run(builder.body(())?)
+        })
     }
 }
 
@@ -348,7 +423,7 @@ fn check_push_events(
     events: &[Value],
     head_sha: &str,
     pr_author: &str,
-    cfg: &Config,
+    config: &Config,
 ) -> (bool, Option<String>) {
     let Some(first) = events.first() else {
         return (false, Some("branch push activity is empty".into()));
@@ -359,20 +434,23 @@ fn check_push_events(
             Some("branch push activity does not match the PR head commit".into()),
         );
     }
-    for ev in events {
-        let Some(actor) = ev["actor"]["login"].as_str().map(str::to_ascii_lowercase) else {
+    for event in events {
+        let Some(actor) = event["actor"]["login"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+        else {
             return (
                 false,
                 Some("a push to the PR branch has an unknown actor".into()),
             );
         };
-        if actor != pr_author && !cfg.is_trusted_pusher(&actor) {
+        if actor != pr_author && !config.is_trusted_pusher(&actor) {
             return (
                 false,
                 Some(format!("another user ({actor}) pushed to the PR branch")),
             );
         }
-        if ev["activity_type"].as_str() == Some("branch_creation") {
+        if event["activity_type"].as_str() == Some("branch_creation") {
             return (true, None);
         }
     }
@@ -382,32 +460,56 @@ fn check_push_events(
     )
 }
 
-fn check(status: u16, body: &str, what: &str) -> Result<()> {
+fn header_str(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+fn check_status(status: u16, body: &str, what: &str) -> Result<()> {
     if status >= 400 {
         bail!("GitHub API {what} failed ({status}): {body}");
     }
     Ok(())
 }
 
-fn parse_next_link(header: Option<&str>) -> Option<String> {
-    for part in header?.split(',') {
-        let mut segs = part.split(';');
-        let url = segs.next()?.trim();
-        if segs.any(|s| s.trim() == r#"rel="next""#) {
-            return url.strip_prefix('<')?.strip_suffix('>').map(str::to_string);
+fn parse_validated_link(api_url: &str, header: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = header else {
+        return Ok(None);
+    };
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let Some(url_token) = segments.next().map(str::trim) else {
+            continue;
+        };
+        if segments.any(|seg| seg.trim() == r#"rel="next""#) {
+            if let Some(url) = url_token
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+            {
+                let allowed = url == api_url
+                    || url.starts_with(&format!("{api_url}/"))
+                    || url.starts_with(&format!("{api_url}?"));
+                if !allowed {
+                    bail!("refusing to follow Link URL outside API base: {url}");
+                }
+                return Ok(Some(url.to_string()));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
-fn pct_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
+fn pct_encode(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            encoded.push_str(&format!("%{byte:02X}"));
         }
     }
-    out
+    encoded
 }

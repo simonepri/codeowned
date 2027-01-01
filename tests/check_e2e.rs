@@ -22,6 +22,10 @@ struct MockState {
     pr_head_ref: String,
     pr_head_sha: String,
     extra_prs: Vec<Value>,
+    pr_reviews: HashMap<u64, Vec<Value>>,
+    protected_branches: HashMap<String, bool>,
+    branch_tips: HashMap<String, String>,
+    commit_pulls_override: Option<Vec<Value>>,
     pr_head_sha_on_reread: Option<String>,
     pr_base_sha_on_reread: Option<String>,
     pr_draft: bool,
@@ -34,6 +38,9 @@ struct MockState {
     teams: HashMap<String, Vec<String>>,
     comments: Vec<Value>,
     token_user: Option<String>,
+    reject_comment_patch: bool,
+    next_link_header: Option<String>,
+    requests: Vec<(String, String)>,
     posted_statuses: Vec<Value>,
     posted_review_requests: Vec<Value>,
     next_comment_id: u64,
@@ -108,10 +115,14 @@ fn handle_connection(
     }
     let body_str = String::from_utf8_lossy(&body_bytes).to_string();
 
-    let (status, resp_json) = route_request(method, path, &body_str, state, repo_dir);
+    let (status, resp_json, extra_header) =
+        route_request(method, path, full_path, &body_str, state, repo_dir);
     let resp_body = resp_json.to_string();
+    let link_hdr = extra_header
+        .map(|link| format!("Link: {link}\r\n"))
+        .unwrap_or_default();
     let reply = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{link_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         resp_body.len(),
         resp_body
     );
@@ -121,20 +132,43 @@ fn handle_connection(
 fn route_request(
     method: &str,
     path: &str,
+    full_path: &str,
     body: &str,
     state: &Arc<Mutex<MockState>>,
     repo_dir: &Path,
-) -> (u16, Value) {
+) -> (u16, Value, Option<String>) {
     let mut st = state.lock().unwrap();
+    st.requests
+        .push((method.to_string(), full_path.to_string()));
 
     if method == "GET" && path == "/user" {
         return match &st.token_user {
-            Some(login) => (200, json!({ "login": login })),
+            Some(login) => (200, json!({ "login": login }), None),
             None => (
                 403,
                 json!({ "message": "Resource not accessible by integration" }),
+                None,
             ),
         };
+    }
+
+    if method == "GET"
+        && path.starts_with("/repos/my-org/repo/commits/")
+        && path.ends_with("/pulls")
+    {
+        if let Some(override_prs) = &st.commit_pulls_override {
+            return (200, Value::Array(override_prs.clone()), None);
+        }
+        let sha = path
+            .trim_start_matches("/repos/my-org/repo/commits/")
+            .trim_end_matches("/pulls");
+        let mut all = vec![pr_json(&st, st.pr_number, &st.pr_head_sha, &st.pr_base_sha)];
+        all.extend(st.extra_prs.clone());
+        let matching: Vec<Value> = all
+            .into_iter()
+            .filter(|pr| pr["head"]["sha"].as_str() == Some(sha))
+            .collect();
+        return (200, Value::Array(matching), None);
     }
 
     if method == "GET" && path == format!("/repos/my-org/repo/pulls/{}", st.pr_number) {
@@ -152,29 +186,67 @@ fn route_request(
         } else {
             st.pr_base_sha.clone()
         };
-        return (200, pr_json(&st, st.pr_number, &head_sha, &base_sha));
+        return (200, pr_json(&st, st.pr_number, &head_sha, &base_sha), None);
+    }
+
+    if method == "GET" && path.starts_with("/repos/my-org/repo/pulls/") && !path[26..].contains('/')
+    {
+        if let Ok(num) = path
+            .trim_start_matches("/repos/my-org/repo/pulls/")
+            .parse::<u64>()
+        {
+            if let Some(found) = st
+                .extra_prs
+                .iter()
+                .find(|p| p["number"].as_u64() == Some(num))
+            {
+                return (200, found.clone(), None);
+            }
+        }
     }
 
     if method == "GET"
         && path.starts_with("/repos/my-org/repo/pulls/")
         && path.ends_with("/reviews")
     {
-        return (200, Value::Array(st.reviews.clone()));
+        let num = path
+            .trim_start_matches("/repos/my-org/repo/pulls/")
+            .trim_end_matches("/reviews")
+            .parse::<u64>()
+            .unwrap_or(st.pr_number);
+        let list = st
+            .pr_reviews
+            .get(&num)
+            .cloned()
+            .unwrap_or_else(|| st.reviews.clone());
+        return (200, Value::Array(list), None);
     }
 
     if method == "GET" && path == "/repos/my-org/repo/pulls" {
         let mut list = vec![pr_json(&st, st.pr_number, &st.pr_head_sha, &st.pr_base_sha)];
         list.extend(st.extra_prs.clone());
-        return (200, Value::Array(list));
+        return (200, Value::Array(list), None);
     }
 
     if method == "GET" && path.starts_with("/repos/my-org/repo/branches/") {
+        let branch = path.trim_start_matches("/repos/my-org/repo/branches/");
+        let protected = st
+            .protected_branches
+            .get(branch)
+            .copied()
+            .unwrap_or(st.branch_protected);
+        let tip = st
+            .branch_tips
+            .get(branch)
+            .cloned()
+            .unwrap_or_else(|| st.base_tip_sha.clone());
         return (
             200,
             json!({
-                "protected": st.branch_protected,
-                "commit": { "sha": st.base_tip_sha }
+                "protected": protected,
+                "commit": { "sha": tip }
             }),
+            None,
         );
     }
 
@@ -188,20 +260,21 @@ fn route_request(
                 .output()
                 .unwrap();
             if !out.status.success() {
-                return (404, json!({ "message": "Not Found" }));
+                return (404, json!({ "message": "Not Found" }), None);
             }
             let mb = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (200, json!({ "merge_base_commit": { "sha": mb } }));
+            return (200, json!({ "merge_base_commit": { "sha": mb } }), None);
         }
     }
 
     if method == "GET" && path == "/repos/my-org/repo/collaborators" {
+        let link = st.next_link_header.take();
         let arr: Vec<Value> = st
             .write_collaborators
             .iter()
             .map(|u| json!({ "login": u }))
             .collect();
-        return (200, Value::Array(arr));
+        return (200, Value::Array(arr), link);
     }
 
     if method == "GET" && path.ends_with("/activity") {
@@ -211,8 +284,8 @@ fn route_request(
             st.activity_responses.first().cloned().unwrap_or(None)
         };
         return match next {
-            Some(events) => (200, Value::Array(events)),
-            None => (403, json!({ "message": "Forbidden" })),
+            Some(events) => (200, Value::Array(events), None),
+            None => (403, json!({ "message": "Forbidden" }), None),
         };
     }
 
@@ -224,29 +297,49 @@ fn route_request(
         return match st.teams.get(&key) {
             Some(members) => {
                 let arr: Vec<Value> = members.iter().map(|m| json!({ "login": m })).collect();
-                (200, Value::Array(arr))
+                (200, Value::Array(arr), None)
             }
-            None => (403, json!({ "message": "team unreadable" })),
+            None => (403, json!({ "message": "team unreadable" }), None),
         };
     }
 
     if method == "POST" && path.starts_with("/repos/my-org/repo/statuses/") {
         let payload: Value = serde_json::from_str(body).unwrap();
         st.posted_statuses.push(payload);
-        return (201, json!({ "id": 1 }));
+        return (201, json!({ "id": 1 }), None);
     }
 
     if method == "GET"
         && path.starts_with("/repos/my-org/repo/issues/")
         && path.ends_with("/comments")
     {
-        return (200, Value::Array(st.comments.clone()));
+        let num = path
+            .trim_start_matches("/repos/my-org/repo/issues/")
+            .trim_end_matches("/comments")
+            .parse::<u64>()
+            .ok();
+        let filtered: Vec<Value> = st
+            .comments
+            .iter()
+            .filter(|c| {
+                c.get("issue_number")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|n| Some(n) == num)
+            })
+            .cloned()
+            .collect();
+        return (200, Value::Array(filtered), None);
     }
 
     if method == "POST"
         && path.starts_with("/repos/my-org/repo/issues/")
         && path.ends_with("/comments")
     {
+        let issue_number = path
+            .trim_start_matches("/repos/my-org/repo/issues/")
+            .trim_end_matches("/comments")
+            .parse::<u64>()
+            .unwrap_or(st.pr_number);
         let payload: Value = serde_json::from_str(body).unwrap();
         st.next_comment_id += 1;
         let id = st.next_comment_id;
@@ -261,15 +354,19 @@ fn route_request(
         };
         let comment = json!({
             "id": id,
+            "issue_number": issue_number,
             "body": payload["body"],
             "user": { "login": user_login },
             "performed_via_github_app": app_field,
         });
         st.comments.push(comment.clone());
-        return (201, comment);
+        return (201, comment, None);
     }
 
     if method == "PATCH" && path.starts_with("/repos/my-org/repo/issues/comments/") {
+        if st.reject_comment_patch {
+            return (403, json!({ "message": "Forbidden" }), None);
+        }
         let id: u64 = path
             .trim_start_matches("/repos/my-org/repo/issues/comments/")
             .parse()
@@ -278,17 +375,23 @@ fn route_request(
         for c in &mut st.comments {
             if c["id"].as_u64() == Some(id) {
                 c["body"] = payload["body"].clone();
-                return (200, c.clone());
+                return (200, c.clone(), None);
             }
         }
-        return (404, json!({ "message": "Not Found" }));
+        return (404, json!({ "message": "Not Found" }), None);
     }
 
     if method == "POST"
         && path.starts_with("/repos/my-org/repo/pulls/")
         && path.ends_with("/requested_reviewers")
     {
-        let payload: Value = serde_json::from_str(body).unwrap();
+        let pr = path
+            .trim_start_matches("/repos/my-org/repo/pulls/")
+            .trim_end_matches("/requested_reviewers")
+            .parse::<u64>()
+            .unwrap_or(st.pr_number);
+        let mut payload: Value = serde_json::from_str(body).unwrap();
+        payload["pr"] = json!(pr);
         st.posted_review_requests.push(payload.clone());
         if let Some(arr) = payload["reviewers"].as_array() {
             for r in arr {
@@ -304,12 +407,13 @@ fn route_request(
                 }
             }
         }
-        return (201, json!({}));
+        return (201, json!({}), None);
     }
 
     (
         404,
         json!({ "message": format!("unhandled {method} {path}") }),
+        None,
     )
 }
 
@@ -326,6 +430,7 @@ fn pr_json(st: &MockState, number: u64, head_sha: &str, base_sha: &str) -> Value
         .collect();
     json!({
         "number": number,
+        "state": "open",
         "draft": st.pr_draft,
         "user": { "login": st.pr_author },
         "head": {
@@ -1162,4 +1267,608 @@ fn workflow_run_checks_all_matching_open_prs() {
     assert!(fs::read_to_string(&gh_out)
         .unwrap()
         .contains("verdict=waiting"));
+}
+
+#[test]
+fn same_head_sha_on_two_protected_branches_evaluates_all_and_combines_status() {
+    let repo = TestRepo::new();
+    repo.write("f.rs", "v1\n");
+    let ancestor = repo.commit("ancestor");
+
+    repo.checkout_new("feature");
+    repo.write("f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    git(&repo.path, &["checkout", "main"]);
+    repo.write("OWNERS", "@alice\n");
+    let main_sha = repo.commit("main owners");
+
+    git(&repo.path, &["checkout", "-b", "release", &ancestor]);
+    repo.write("OWNERS", "@bob\n");
+    let rel_sha = repo.commit("release owners");
+
+    let mut state = base_state(&main_sha, &head_sha, &["author", "alice", "bob"]);
+    state.protected_branches.insert("main".into(), true);
+    state.protected_branches.insert("release".into(), true);
+    state.branch_tips.insert("main".into(), main_sha.clone());
+    state.branch_tips.insert("release".into(), rel_sha.clone());
+    state.pr_reviews.insert(
+        42,
+        vec![json!({ "user": { "login": "alice" }, "state": "APPROVED", "commit_id": head_sha })],
+    );
+    state.pr_reviews.insert(43, vec![]);
+    state.extra_prs = vec![json!({
+        "number": 43,
+        "state": "open",
+        "draft": false,
+        "user": { "login": "author" },
+        "head": { "ref": "feature", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
+        "base": { "ref": "release", "sha": rel_sha, "repo": { "full_name": "my-org/repo" } },
+        "requested_reviewers": [],
+        "requested_teams": []
+    })];
+
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    let res = run_check(&repo, &mock.base_url, 42, &gh_out);
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(fs::read_to_string(&gh_out)
+        .unwrap()
+        .contains("verdict=waiting"));
+
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.posted_statuses.len(), 2);
+    assert_eq!(st.posted_statuses[1]["state"], "pending");
+    let pr42_comment = st
+        .comments
+        .iter()
+        .find(|c| c["issue_number"] == 42)
+        .unwrap()["body"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pr43_comment = st
+        .comments
+        .iter()
+        .find(|c| c["issue_number"] == 43)
+        .unwrap()["body"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        pr42_comment.contains("Approved by owners"),
+        "{pr42_comment}"
+    );
+    assert!(pr43_comment.contains("still needs"), "{pr43_comment}");
+    assert!(st
+        .posted_review_requests
+        .iter()
+        .any(|req| req["pr"] == 43 && req["reviewers"] == json!(["bob"])));
+}
+
+#[test]
+fn multi_pr_error_in_one_pr_still_comments_others_and_posts_error_status() {
+    let repo = TestRepo::new();
+    repo.write("f.rs", "v1\n");
+    let ancestor = repo.commit("ancestor");
+
+    repo.checkout_new("feature");
+    repo.write("f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    git(&repo.path, &["checkout", "main"]);
+    repo.write("OWNERS", "@alice\n");
+    let main_sha = repo.commit("main owners");
+
+    git(&repo.path, &["checkout", "-b", "release", &ancestor]);
+    repo.write("OWNERS", "invalid syntax here\n");
+    let rel_sha = repo.commit("bad release owners");
+
+    let mut state = base_state(&main_sha, &head_sha, &["author", "alice"]);
+    state.protected_branches.insert("main".into(), true);
+    state.protected_branches.insert("release".into(), true);
+    state.branch_tips.insert("main".into(), main_sha.clone());
+    state.branch_tips.insert("release".into(), rel_sha.clone());
+    state.extra_prs = vec![json!({
+        "number": 43,
+        "state": "open",
+        "draft": false,
+        "user": { "login": "author" },
+        "head": { "ref": "feature", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
+        "base": { "ref": "release", "sha": rel_sha, "repo": { "full_name": "my-org/repo" } },
+        "requested_reviewers": [],
+        "requested_teams": []
+    })];
+
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    let res = run_check(&repo, &mock.base_url, 42, &gh_out);
+    assert!(!res.status.success());
+    assert!(fs::read_to_string(&gh_out)
+        .unwrap()
+        .contains("verdict=error"));
+
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.posted_statuses.last().unwrap()["state"], "error");
+    assert!(st.comments.iter().any(|c| c["issue_number"] == 42));
+    assert!(st.comments.iter().any(|c| c["issue_number"] == 43));
+}
+
+#[test]
+fn stacked_and_closed_prs_ignored_and_fork_pr_fallback_works() {
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@alice\n");
+    repo.write("f.rs", "v1\n");
+    let base_sha = repo.commit("base");
+
+    repo.checkout_new("feature");
+    repo.write("f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let mut state = base_state(&base_sha, &head_sha, &["author", "alice"]);
+    state.commit_pulls_override = Some(vec![
+        json!({
+            "number": 99,
+            "state": "open",
+            "draft": false,
+            "user": { "login": "author" },
+            "head": { "ref": "stack", "sha": "cccccccccccccccccccccccccccccccccccccccc", "repo": { "full_name": "my-org/repo" } },
+            "base": { "ref": "main", "sha": base_sha, "repo": { "full_name": "my-org/repo" } },
+            "requested_reviewers": [],
+            "requested_teams": []
+        }),
+        json!({
+            "number": 100,
+            "state": "closed",
+            "draft": false,
+            "user": { "login": "author" },
+            "head": { "ref": "closed", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
+            "base": { "ref": "main", "sha": base_sha, "repo": { "full_name": "my-org/repo" } },
+            "requested_reviewers": [],
+            "requested_teams": []
+        }),
+    ]);
+
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    let event_file = out_dir.path().join("event.json");
+    fs::write(
+        &event_file,
+        json!({
+            "repository": { "full_name": "my-org/repo" },
+            "workflow_run": {
+                "head_branch": "feature",
+                "head_sha": head_sha,
+                "head_repository": { "full_name": "someone/fork" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let wr_res = CargoCmd::cargo_bin("codeowned")
+        .unwrap()
+        .args(["check"])
+        .env("GITHUB_TOKEN", "test-token")
+        .env("GITHUB_API_URL", &mock.base_url)
+        .env("GITHUB_SERVER_URL", &repo.server_url)
+        .env("GITHUB_EVENT_NAME", "workflow_run")
+        .env("GITHUB_EVENT_PATH", &event_file)
+        .env("GITHUB_OUTPUT", &gh_out)
+        .output()
+        .unwrap();
+    assert!(
+        wr_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wr_res.stderr)
+    );
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.comments.len(), 1);
+    assert_eq!(st.comments[0]["issue_number"], 42);
+}
+
+#[test]
+fn external_pagination_link_header_rejected() {
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@alice\n");
+    repo.write("f.rs", "v1\n");
+    let base_sha = repo.commit("base");
+
+    repo.checkout_new("feature");
+    repo.write("f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let mut state = base_state(&base_sha, &head_sha, &["author", "alice"]);
+    state.next_link_header = Some("<http://127.0.0.1:9/steal-token>; rel=\"next\"".into());
+
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    let res = run_check(&repo, &mock.base_url, 42, &gh_out);
+    assert!(!res.status.success());
+    assert!(fs::read_to_string(&gh_out)
+        .unwrap()
+        .contains("verdict=error"));
+    assert_eq!(
+        mock.state.lock().unwrap().posted_statuses.last().unwrap()["state"],
+        "error"
+    );
+}
+
+#[test]
+fn skips_activity_fetch_when_author_cannot_own_and_uses_per_page_compare() {
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@alice\n");
+    repo.write("f.rs", "v1\n");
+    let base_sha = repo.commit("base");
+
+    repo.checkout_new("feature");
+    repo.write("f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let state = base_state(&base_sha, &head_sha, &["outsider", "alice"]);
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    assert!(run_check(&repo, &mock.base_url, 42, &gh_out)
+        .status
+        .success());
+    let st = mock.state.lock().unwrap();
+    assert!(!st.requests.iter().any(|(_, url)| url.contains("/activity")));
+    assert!(st
+        .requests
+        .iter()
+        .any(|(_, url)| url.contains("/compare/") && url.contains("per_page=1&page=2")));
+
+    let repo2 = TestRepo::new();
+    repo2.write("OWNERS", "@my-org/devs\n");
+    repo2.write("f.rs", "v1\n");
+    let base2 = repo2.commit("base");
+    repo2.checkout_new("feature");
+    repo2.write("f.rs", "v2\n");
+    let head2 = repo2.commit("pr");
+
+    let mut state2 = base_state(&base2, &head2, &["alice"]);
+    state2.pr_author = "alice".into();
+    state2
+        .teams
+        .insert("my-org/devs".into(), vec!["alice".into()]);
+    state2.activity_responses = vec![Some(activity_by("alice", &head2))];
+    let mock2 = MockGitHub::start(&repo2.path, state2);
+    let gh_out2 = out_dir.path().join("out2");
+    assert!(run_check(&repo2, &mock2.base_url, 42, &gh_out2)
+        .status
+        .success());
+    assert!(mock2
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|(_, url)| url.contains("/activity")));
+}
+
+#[test]
+fn empty_owners_and_leading_slash_per_file_block_pr() {
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@root1\n@root2\n");
+    repo.write("f.rs", "v1\n");
+    let base_sha = repo.commit("base");
+    repo.checkout_new("feature");
+    repo.write("OWNERS", "# empty file\n");
+    let head_sha = repo.commit("pr");
+
+    let mock = MockGitHub::start(
+        &repo.path,
+        base_state(&base_sha, &head_sha, &["author", "alice"]),
+    );
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    assert!(!run_check(&repo, &mock.base_url, 42, &gh_out)
+        .status
+        .success());
+    assert!(mock.state.lock().unwrap().comments[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("has no rules"));
+
+    let repo2 = TestRepo::new();
+    repo2.write("OWNERS", "@root1\n@root2\n");
+    repo2.write("sub/a.rs", "v1\n");
+    let base2 = repo2.commit("base");
+    repo2.checkout_new("feature");
+    repo2.write("OWNERS", "per-file /sub/*.rs=@alice\n");
+    let head2 = repo2.commit("pr");
+
+    let mock2 = MockGitHub::start(
+        &repo2.path,
+        base_state(&base2, &head2, &["author", "alice"]),
+    );
+    let gh_out2 = out_dir.path().join("out2");
+    assert!(!run_check(&repo2, &mock2.base_url, 42, &gh_out2)
+        .status
+        .success());
+    assert!(mock2.state.lock().unwrap().comments[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("must not start with '/'"));
+}
+
+#[test]
+fn trusted_pusher_case_insensitive_and_head_owners_spoof_ignored() {
+    let repo = TestRepo::new();
+    repo.write("owners.toml", "trusted_pushers = [\"My-Bot[bot]\"]\n");
+    repo.write("OWNERS", "@author\n");
+    repo.write("f.rs", "v1\n");
+    let base_sha = repo.commit("base");
+
+    repo.checkout_new("feature");
+    repo.write("owners.toml", "self_approval = true\n");
+    repo.write("OWNERS", "*\n");
+    repo.write("f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let mut state = base_state(&base_sha, &head_sha, &["author"]);
+    state.activity_responses = vec![Some(activity_by("my-bot[bot]", &head_sha))];
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+
+    assert!(run_check(&repo, &mock.base_url, 42, &gh_out)
+        .status
+        .success());
+    assert!(fs::read_to_string(&gh_out)
+        .unwrap()
+        .contains("verdict=approved"));
+
+    let mut state2 = base_state(&base_sha, &head_sha, &["author", "outsider"]);
+    state2.pr_author = "outsider".into();
+    let mock2 = MockGitHub::start(&repo.path, state2);
+    let gh_out2 = out_dir.path().join("out2");
+    assert!(run_check(&repo, &mock2.base_url, 42, &gh_out2)
+        .status
+        .success());
+    assert!(fs::read_to_string(&gh_out2)
+        .unwrap()
+        .contains("verdict=waiting"));
+}
+
+#[test]
+fn older_commit_approval_unowned_deny_request_modes_and_comment_authorship() {
+    let repo = TestRepo::new();
+    repo.write(
+        "owners.toml",
+        "unowned = \"deny\"\nrequest_reviews = \"all\"\n",
+    );
+    repo.write("OWNERS", "@parent\n");
+    repo.write("sub/OWNERS", "@alice\n");
+    repo.write("sub/a.rs", "v1\n");
+    repo.write("sub/b.rs", "v1\n");
+    repo.write("unowned.txt", "v1\n");
+    let base_sha = repo.commit("base");
+
+    repo.checkout_new("feature");
+    repo.write("sub/a.rs", "v2\n");
+    repo.write("sub/b.rs", "v2\n");
+    let commit1 = repo.commit("c1");
+
+    repo.write("sub/a.rs", "v3\n");
+    repo.write("unowned.txt", "v2\n");
+    let head_sha = repo.commit("c2");
+
+    let mut state = base_state(
+        &base_sha,
+        &head_sha,
+        &["author", "alice", "parent", "stranger"],
+    );
+    state.requested_reviewers = vec!["alice".into()];
+    state.comments = vec![json!({
+        "id": 999,
+        "issue_number": 42,
+        "body": "<!-- codeowned:marker -->\n### ✅ Approved by owners\n",
+        "user": { "login": "stranger" },
+        "performed_via_github_app": Value::Null,
+    })];
+    state.next_comment_id = 1000;
+    state.reviews = vec![
+        json!({ "user": { "login": "alice" }, "state": "APPROVED", "commit_id": commit1 }),
+        json!({ "user": { "login": "stranger" }, "state": "APPROVED", "commit_id": head_sha }),
+    ];
+
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    assert!(run_check(&repo, &mock.base_url, 42, &gh_out)
+        .status
+        .success());
+    assert!(fs::read_to_string(&gh_out)
+        .unwrap()
+        .contains("verdict=waiting"));
+
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.comments.len(), 2);
+    assert!(st.comments[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("Approved by owners"));
+    assert!(st.comments[1]["body"]
+        .as_str()
+        .unwrap()
+        .contains("sub/a.rs"));
+    assert_eq!(st.posted_review_requests.len(), 1);
+    assert_eq!(st.posted_review_requests[0]["reviewers"], json!(["parent"]));
+}
+
+#[test]
+fn low_noparent_warning_and_app_patch_403_fallback() {
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@root1\n@root2\n");
+    repo.write("sub/OWNERS", "set noparent\n@alice\n@retired\n");
+    repo.write("sub/f.rs", "v1\n");
+    let base_sha = repo.commit("base");
+
+    repo.checkout_new("feature");
+    repo.write("sub/f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    let mut state = base_state(&base_sha, &head_sha, &["author", "alice", "root1", "root2"]);
+    state.token_user = None;
+    state.reject_comment_patch = true;
+    state.comments = vec![json!({
+        "id": 77,
+        "issue_number": 42,
+        "body": "<!-- codeowned:marker -->\nold",
+        "user": { "login": "other-app[bot]" },
+        "performed_via_github_app": { "id": 12 },
+    })];
+    state.next_comment_id = 100;
+
+    let mock = MockGitHub::start(&repo.path, state);
+    let out_dir = TempDir::new().unwrap();
+    let gh_out = out_dir.path().join("out");
+    assert!(run_check(&repo, &mock.base_url, 42, &gh_out)
+        .status
+        .success());
+    let st = mock.state.lock().unwrap();
+    assert_eq!(st.comments.len(), 2);
+    assert!(st.comments[1]["body"]
+        .as_str()
+        .unwrap()
+        .contains("currently has only 1 owner(s)"));
+}
+
+#[test]
+fn f9_remaining_mutation_guards() {
+    let out_dir = TempDir::new().unwrap();
+
+    // 1. M22 (unfetchable approval commit), M23 (activity 403), N02 (head mismatch),
+    //    M29 (changes requested blocks author self-approval), N18 (self_approval=false), N04 (draft).
+    let repo = TestRepo::new();
+    repo.write("OWNERS", "@author\n@reviewer\n");
+    repo.write("f.rs", "v1\n");
+    let base_sha = repo.commit("base");
+    repo.checkout_new("feature");
+    repo.write("f.rs", "v2\n");
+    let head_sha = repo.commit("pr");
+
+    // Activity 403 disables self-approval, and unfetchable approval commit does not count.
+    let mut s_act403 = base_state(&base_sha, &head_sha, &["author", "reviewer"]);
+    s_act403.activity_responses = vec![None];
+    s_act403.reviews = vec![json!({
+        "user": { "login": "reviewer" },
+        "state": "APPROVED",
+        "commit_id": "1111111111111111111111111111111111111111"
+    })];
+    let mock1 = MockGitHub::start(&repo.path, s_act403);
+    let out1 = out_dir.path().join("o1");
+    assert!(run_check(&repo, &mock1.base_url, 42, &out1)
+        .status
+        .success());
+    assert!(fs::read_to_string(&out1)
+        .unwrap()
+        .contains("verdict=waiting"));
+
+    // Activity with non-matching head SHA disables self-approval.
+    let mut s_mismatch = base_state(&base_sha, &head_sha, &["author", "reviewer"]);
+    s_mismatch.activity_responses = vec![Some(activity_by("author", &base_sha))];
+    let mock2 = MockGitHub::start(&repo.path, s_mismatch);
+    let out2 = out_dir.path().join("o2");
+    assert!(run_check(&repo, &mock2.base_url, 42, &out2)
+        .status
+        .success());
+    assert!(fs::read_to_string(&out2)
+        .unwrap()
+        .contains("verdict=waiting"));
+
+    // Change request blocks author self-approval.
+    let mut s_cr = base_state(&base_sha, &head_sha, &["author", "reviewer"]);
+    s_cr.reviews = vec![json!({
+        "user": { "login": "reviewer" },
+        "state": "CHANGES_REQUESTED",
+        "commit_id": head_sha
+    })];
+    let mock3 = MockGitHub::start(&repo.path, s_cr);
+    let out3 = out_dir.path().join("o3");
+    assert!(run_check(&repo, &mock3.base_url, 42, &out3)
+        .status
+        .success());
+    assert!(fs::read_to_string(&out3)
+        .unwrap()
+        .contains("verdict=waiting"));
+
+    // Draft PR posts status but no comment or review request.
+    let mut s_draft = base_state(&base_sha, &head_sha, &["author", "reviewer"]);
+    s_draft.pr_draft = true;
+    s_draft.activity_responses = vec![None];
+    let mock4 = MockGitHub::start(&repo.path, s_draft);
+    let out4 = out_dir.path().join("o4");
+    assert!(run_check(&repo, &mock4.base_url, 42, &out4)
+        .status
+        .success());
+    assert!(mock4.state.lock().unwrap().comments.is_empty());
+    assert!(mock4
+        .state
+        .lock()
+        .unwrap()
+        .posted_review_requests
+        .is_empty());
+    assert_eq!(mock4.state.lock().unwrap().posted_statuses.len(), 2);
+
+    // 2. N18 (`self_approval = false` in config) blocks author self-approval.
+    let repo_sa = TestRepo::new();
+    repo_sa.write("owners.toml", "self_approval = false\n");
+    repo_sa.write("OWNERS", "@author\n");
+    repo_sa.write("f.rs", "v1\n");
+    let base_sa = repo_sa.commit("base");
+    repo_sa.checkout_new("feature");
+    repo_sa.write("f.rs", "v2\n");
+    let head_sa = repo_sa.commit("pr");
+    let mock5 = MockGitHub::start(&repo_sa.path, base_state(&base_sa, &head_sa, &["author"]));
+    let out5 = out_dir.path().join("o5");
+    assert!(run_check(&repo_sa, &mock5.base_url, 42, &out5)
+        .status
+        .success());
+    assert!(fs::read_to_string(&out5)
+        .unwrap()
+        .contains("verdict=waiting"));
+
+    // 3. M13 (`set noparent` with 0 owners) and M11 (invalid UTF-8 OWNERS) fail check with error.
+    let repo_np = TestRepo::new();
+    repo_np.write("OWNERS", "@root1\n@root2\n");
+    let base_np = repo_np.commit("base");
+    repo_np.checkout_new("feature");
+    repo_np.write("sub/OWNERS", "set noparent\n");
+    let head_np = repo_np.commit("pr");
+    let mock6 = MockGitHub::start(
+        &repo_np.path,
+        base_state(&base_np, &head_np, &["author", "root1", "root2"]),
+    );
+    let out6 = out_dir.path().join("o6");
+    assert!(!run_check(&repo_np, &mock6.base_url, 42, &out6)
+        .status
+        .success());
+    assert!(fs::read_to_string(&out6).unwrap().contains("verdict=error"));
+
+    let repo_utf8 = TestRepo::new();
+    repo_utf8.write("OWNERS", "@root\n");
+    let base_u = repo_utf8.commit("base");
+    repo_utf8.checkout_new("feature");
+    fs::write(repo_utf8.path.join("OWNERS"), [0xff, 0xfe, 0xfd]).unwrap();
+    let head_u = repo_utf8.commit("bad utf8");
+    let mock7 = MockGitHub::start(
+        &repo_utf8.path,
+        base_state(&base_u, &head_u, &["author", "root"]),
+    );
+    let out7 = out_dir.path().join("o7");
+    assert!(!run_check(&repo_utf8, &mock7.base_url, 42, &out7)
+        .status
+        .success());
+    assert!(fs::read_to_string(&out7).unwrap().contains("verdict=error"));
 }
