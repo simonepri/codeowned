@@ -83,7 +83,7 @@ fn who_works_from_subdirectory_and_supports_json() {
 }
 
 #[test]
-fn lint_catches_errors_and_warns_on_cycles_and_slash_globs() {
+fn lint_catches_errors_unowned_config_and_warns_on_cycles_and_slash_globs() {
     let repo = Repo::new();
     repo.write("OWNERS", "include /sub/OWNERS\nper-file sub/*.rs=@alice\n");
     repo.write("sub/OWNERS", "include /OWNERS\n@bob\n");
@@ -101,7 +101,21 @@ fn lint_catches_errors_and_warns_on_cycles_and_slash_globs() {
     assert!(stderr.contains("import cycle"));
     assert!(stderr.contains("contains '/'"));
 
-    // Adding a bad line fails lint.
+    // owners.toml with no owner fails lint.
+    repo.write("OWNERS", "per-file sub/*.rs=@alice\n");
+    repo.write("owners.toml", "unowned = \"allow\"\n");
+    let no_cfg_owner = CargoCmd::cargo_bin("codeowned")
+        .unwrap()
+        .current_dir(&repo.path)
+        .args(["lint"])
+        .output()
+        .unwrap();
+    assert!(!no_cfg_owner.status.success());
+    assert!(String::from_utf8_lossy(&no_cfg_owner.stderr)
+        .contains("owners.toml itself must have an owner"));
+
+    // Bad line fails lint.
+    repo.write("OWNERS", "@root\n");
     repo.write("sub/OWNERS", "bad line here\n");
     let bad = CargoCmd::cargo_bin("codeowned")
         .unwrap()
@@ -114,8 +128,7 @@ fn lint_catches_errors_and_warns_on_cycles_and_slash_globs() {
 }
 
 #[test]
-fn init_fresh_and_migrations_with_comparison() {
-    // 1. Fresh init creates starter files.
+fn init_fresh_and_codeowners_migration_globs_and_comparison() {
     let fresh = Repo::new();
     fresh.write("README.md", "hi\n");
     fresh.track_all();
@@ -134,11 +147,16 @@ fn init_fresh_and_migrations_with_comparison() {
         .join(".github/workflows/owners-review.yml")
         .exists());
 
-    // 2. Migrate from GitHub CODEOWNERS.
+    // B12: CODEOWNERS `/src` (no trailing slash), `docs/` (any depth), `docs/*` (direct children only).
     let gh_repo = Repo::new();
-    gh_repo.write(".github/CODEOWNERS", "* @root\n/src/billing/ @alice\n");
-    gh_repo.write("README.md", "hi\n");
-    gh_repo.write("src/billing/a.rs", "fn a() {}\n");
+    gh_repo.write(
+        ".github/CODEOWNERS",
+        "* @root\n/src @src-owner\ndocs/ @docs-owner\ndocs/* @top-doc\n",
+    );
+    gh_repo.write("src/a.rs", "fn a() {}\n");
+    gh_repo.write("a/docs/nested.md", "nested\n");
+    gh_repo.write("docs/top.md", "top\n");
+    gh_repo.write("docs/deep/sub.md", "sub\n");
     gh_repo.track_all();
 
     let res = CargoCmd::cargo_bin("codeowned")
@@ -153,42 +171,74 @@ fn init_fresh_and_migrations_with_comparison() {
         String::from_utf8_lossy(&res.stderr)
     );
     let out = String::from_utf8_lossy(&res.stdout);
-    // .github/CODEOWNERS + README.md => same approvers (@root); src/billing/a.rs => more people (@alice + @root)
-    assert!(out.contains("same approvers"), "{out}");
-    assert!(out.contains("1 files: more people can approve"), "{out}");
-    assert!(gh_repo.path.join("src/billing/OWNERS").exists());
+    // `src/a.rs` matched `/src @src-owner` before; after inheritance includes `@root`.
+    assert!(
+        out.contains("src/a.rs: @src-owner -> @root, @src-owner"),
+        "{out}"
+    );
+    // `docs/deep/sub.md` matched `docs/` (`@docs-owner`), NOT `docs/*` (`@top-doc`).
+    assert!(out.contains("docs/deep/sub.md: @docs-owner ->"), "{out}");
+    // `docs/top.md` matched `docs/*` (`@top-doc`) last.
+    assert!(out.contains("docs/top.md: @top-doc ->"), "{out}");
+}
 
-    // 3. Migrate from Codeowners Plus.
+#[test]
+fn init_codeowners_plus_uses_non_any_depth_globs_for_before_comparison() {
     let cop_repo = Repo::new();
     cop_repo.write(
         "codeowners.toml",
-        "ignore = [\"docs\"]\nallow_self_approval = true\n",
+        "ignore = [\"ignored\"]\nallow_self_approval = true\n",
     );
-    cop_repo.write(".codeowners", "* @root\n&*.lock @sec\n");
+    cop_repo.write(".codeowners", "* @root\n*.md @root-md\n&*.lock @sec\n");
     cop_repo.write("src/.codeowners", "*.rs @rust-team\n");
-    cop_repo.write("docs/guide.md", "doc\n");
+    cop_repo.write("ignored/guide.md", "doc\n");
     cop_repo.write("src/lib.rs", "lib\n");
-    cop_repo.write("Cargo.lock", "lock\n");
+    cop_repo.write("src/sub/deep.md", "deep\n");
     cop_repo.track_all();
 
-    let res_cop = CargoCmd::cargo_bin("codeowned")
+    let res = CargoCmd::cargo_bin("codeowned")
         .unwrap()
         .current_dir(&cop_repo.path)
         .args(["init", "--from", "codeowners-plus"])
         .output()
         .unwrap();
     assert!(
-        res_cop.status.success(),
+        res.status.success(),
         "{}",
-        String::from_utf8_lossy(&res_cop.stderr)
+        String::from_utf8_lossy(&res.stderr)
     );
-    let out_cop = String::from_utf8_lossy(&res_cop.stdout);
-    let err_cop = String::from_utf8_lossy(&res_cop.stderr);
-    assert!(err_cop.contains("has no equivalent in OWNERS"), "{err_cop}");
+    let out = String::from_utf8_lossy(&res.stdout);
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("has no equivalent in OWNERS"), "{err}");
+    // In Codeowners Plus, root `.codeowners` `*.md` does NOT match `src/sub/deep.md` (not any-depth),
+    // so before was `@root` fallback while after (find-owners `per-file *.md`) adds `@root-md`.
     assert!(
-        out_cop.contains("more people can approve") || out_cop.contains("same approvers"),
-        "{out_cop}"
+        out.contains("src/sub/deep.md: @root -> @root, @root-md"),
+        "{out}"
     );
-    assert!(cop_repo.path.join("src/OWNERS").exists());
-    assert!(cop_repo.path.join("OWNERS").exists());
+}
+
+#[test]
+fn init_migration_prints_all_differences_over_50() {
+    let diff_repo = Repo::new();
+    diff_repo.write(".github/CODEOWNERS", "* @root\n/sub/* @sub\n");
+    for i in 0..60 {
+        diff_repo.write(&format!("sub/f{i:02}.rs"), "fn f() {}\n");
+    }
+    diff_repo.track_all();
+    let res = CargoCmd::cargo_bin("codeowned")
+        .unwrap()
+        .current_dir(&diff_repo.path)
+        .args(["init", "--from", "codeowners"])
+        .output()
+        .unwrap();
+    assert!(res.status.success());
+    let out = String::from_utf8_lossy(&res.stdout);
+    assert!(out.contains("60 files: more people can approve"), "{out}");
+    for i in 0..60 {
+        assert!(
+            out.contains(&format!("sub/f{i:02}.rs:")),
+            "missing f{i:02} in:\n{out}"
+        );
+    }
 }
