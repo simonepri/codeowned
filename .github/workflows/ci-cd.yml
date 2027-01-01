@@ -104,7 +104,7 @@ jobs:
           else
             shasum -a 256 "dist/codeowned-${TARGET}.tar.gz" | awk '{print $1}' > "dist/codeowned-${TARGET}.tar.gz.sha256"
           fi
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e8b6bfb58ed0dc250532a4f # v7.0.0
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: dist-${{ matrix.target }}
           path: dist/
