@@ -44,13 +44,13 @@ One invalid line fails the entire `OWNERS` file with file name and line number.
 ```toml
 identity = "github"                 # "github" (default) or "email"
 default_domain = "example.com"      # expands bob@ to bob@example.com
-unowned = "deny"                    # "deny" (default) or "allow"
+unowned = "allow"                   # "allow" (default) or "deny"
 self_approval = true                # author who owns a file satisfies it (default: true)
 request_reviews = "direct"          # "direct" (default), "all", or "none"
 trusted_pushers = ["my-bot[bot]"]   # bots that may push without disabling self-approval
 
 [[restricted]]
-files = ["src/product/**/*.sql"]    # Java NIO globs matched from repository root
+files = ["src/product/**/*.sql"]    # root globs; **/ matches zero or more directories
 owners = "/owners/DATABASE_OWNERS"  # OWNERS file naming the required owners
 
 [identities]
@@ -61,6 +61,8 @@ bob = "bob-gh"                      # maps email local-part (under default_domai
 
 When a file matches a `[[restricted]]` entry in `owners.toml`, normal `OWNERS` inheritance and `per-file` rules are ignored for that file; only the listed restricted owners count as direct owners. Overlapping `[[restricted]]` entries that match the same file are rejected rather than letting one silently win.
 
+Unlike `OWNERS` globs (which follow Gerrit's Java NIO behavior), `[[restricted]]` `files` patterns treat `**/` as zero or more directories so `src/product/**/*.sql` also protects `src/product/a.sql`.
+
 ### Adoption defaults
 
-When `owners.toml` or the root `OWNERS` file does not yet exist on the base branch, `codeowned` falls back to safe defaults (`unowned = "deny"`, `self_approval = true`, `request_reviews = "direct"`) rather than failing immediately. Files covered by an `OWNERS` file work normally, and files with no covering rule wait for an owner until `unowned = "allow"` or a root `OWNERS` file is added.
+When `owners.toml` or the root `OWNERS` file does not yet exist on the base branch, `codeowned` falls back to defaults (`unowned = "allow"`, `self_approval = true`, `request_reviews = "direct"`). Any file covered by an `OWNERS` file still requires its owners (including when all listed owners lost write access), while uncovered files pass unless `unowned = "deny"` is set.

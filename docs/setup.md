@@ -9,13 +9,19 @@ Run `codeowned init` to generate two workflows:
 1. `.github/workflows/owners.yml` runs on `pull_request_target` and `workflow_run` (for `Owners review`), with `contents: read`, `pull-requests: write`, and `statuses: write`.
 2. `.github/workflows/owners-review.yml` has `permissions: {}` and triggers `owners.yml` when reviews are submitted or dismissed, so PR branches never gain write permissions on review events.
 
-For fork pull requests, GitHub leaves `workflow_run.pull_requests` empty. `codeowned` looks up the open PR using the head repository, head branch, and head SHA.
+For fork pull requests, GitHub leaves `workflow_run.pull_requests` empty. `codeowned` looks up open PRs using `head={owner}:{branch}` and evaluates every PR whose head SHA matches.
+
+## Protecting `owners.toml` and workflows
+
+Make sure both `owners.toml` and `.github/workflows/` have owners in your root `OWNERS` file (or via `per-file`). Without owners on those paths (especially when `unowned = "allow"`), a PR could weaken `owners.toml` or modify workflow files without an owner's approval.
 
 ## Branch protection requirement
 
 GitHub attaches commit statuses to a commit SHA rather than a pull request. Without a branch-protection check, an attacker could open a second PR from the same commit into an unprotected branch whose `OWNERS` file they control, earn a green status there, and reuse that commit on the real PR.
 
 To prevent this, `codeowned` checks `GET /repos/{owner}/{repo}/branches/{base}` and evaluates PRs only when `protected` is `true` (which covers both branch protection rules and repository rulesets). For unprotected base branches, `codeowned` posts no status, logs the reason, and sets `verdict=skipped`.
+
+Note that if your repository has multiple protected branches with different `OWNERS` rules, two PRs from the same head commit into two different protected branches still share that commit's status on GitHub.
 
 ## Basic vs. hardened setup
 
@@ -34,7 +40,7 @@ When updating an existing PR comment, `codeowned` looks for its hidden HTML mark
 ## Action interface
 
 Inputs:
-- `token` (required): GitHub API token.
+- `token` (optional, default `${{ github.token }}`): GitHub API token.
 - `status-name` (optional, default `codeowned`): commit status context name.
 - `post-status` (optional, default `true`): set `false` when another workflow step posts the status.
 

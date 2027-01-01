@@ -7,9 +7,10 @@ use std::process::ExitCode;
 use codeowned::core::owners_file::{self, is_valid_owners_filename};
 
 fn main() -> ExitCode {
-    let dir = env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/tmp/owners-research/corpus".to_string());
+    let Some(dir) = env::args().nth(1) else {
+        eprintln!("usage: corpus_check <directory>");
+        return ExitCode::FAILURE;
+    };
     let root = PathBuf::from(&dir);
     if !root.exists() {
         eprintln!("directory does not exist: {}", root.display());
@@ -67,11 +68,13 @@ fn main() -> ExitCode {
             Ok(_) => ok += 1,
             Err(err) => {
                 failed += 1;
-                let key = summarize_reason(&err.message);
-                by_reason
-                    .entry(key)
-                    .or_default()
-                    .push(format!("{}:{} ({})", err.file, err.line, err.message));
+                let msg = err.to_string();
+                let key = if msg.contains("cross-repository") {
+                    "cross-repository import".to_string()
+                } else {
+                    msg.clone()
+                };
+                by_reason.entry(key).or_default().push(msg);
             }
         }
     }
@@ -110,29 +113,4 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-fn summarize_reason(msg: &str) -> String {
-    if let Some(prefix) = msg.split(':').next() {
-        if prefix.starts_with("invalid line") {
-            if msg.contains("//") {
-                return "invalid line containing // (Chromium root import or comment?)".to_string();
-            }
-            if msg.contains("per-file") {
-                return "invalid per-file line".to_string();
-            }
-            if msg.contains("file:") || msg.contains("include") {
-                return "invalid import line".to_string();
-            }
-            return "invalid line (other)".to_string();
-        }
-        if prefix.starts_with("cross-repository") {
-            return "cross-repository import".to_string();
-        }
-        if prefix.starts_with("imported file must be named") {
-            return "imported file non-OWNERS name".to_string();
-        }
-        return prefix.to_string();
-    }
-    msg.to_string()
 }

@@ -5,11 +5,11 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use serde::Serialize;
+use serde_json::json;
 
 use crate::core::config::Config;
-use crate::core::ownership::{FileRead, FileReader, OwnershipResolver};
-use crate::git::{find_repo_root, LocalFileReader};
+use crate::core::ownership::OwnershipResolver;
+use crate::git::{find_repo_root, load_from_checkout};
 
 #[derive(Args)]
 pub struct WhoArgs {
@@ -20,128 +20,77 @@ pub struct WhoArgs {
     pub json: bool,
 }
 
-#[derive(Serialize)]
-struct WhoJson<'a> {
-    path: &'a str,
-    restricted_by: Option<&'a str>,
-    wildcard: bool,
-    unowned: bool,
-    noparent: Option<WhoNoParentJson<'a>>,
-    owners: Vec<WhoOwnerJson<'a>>,
-    warnings: &'a [String],
-}
-
-#[derive(Serialize)]
-struct WhoNoParentJson<'a> {
-    file: &'a str,
-    line: Option<usize>,
-    per_file: bool,
-}
-
-#[derive(Serialize)]
-struct WhoOwnerJson<'a> {
-    owner: String,
-    kind: &'static str,
-    file: &'a str,
-    line: usize,
-    imported_from: Option<&'a str>,
-}
-
 pub fn run(args: WhoArgs) -> Result<ExitCode> {
-    let cwd = std::env::current_dir().context("failed to read current working directory")?;
-    let repo_root = find_repo_root(&cwd)?;
-    let repo_path = resolve_target_path(&repo_root, &cwd, &args.path)?;
-
-    let reader = LocalFileReader::new(repo_root);
-    let config = match reader
-        .read_file("owners.toml")
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-    {
-        FileRead::Found(text) => Config::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?,
-        FileRead::Missing => Config::default(),
-        FileRead::NotRegularFile { kind } => {
-            bail!("owners.toml is a {kind}, expected a regular file");
-        }
-    };
-
-    let mut resolver = OwnershipResolver::new(&reader, &config);
-    let fo = resolver
-        .resolve(&repo_path)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
+    let cwd = std::env::current_dir()?;
+    let root = find_repo_root(&cwd)?;
+    let repo_path = resolve_target_path(&root, &cwd, &args.path)?;
+    let files = load_from_checkout(&root)?;
+    let cfg = files
+        .read_regular("owners.toml")?
+        .map(Config::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let fo = OwnershipResolver::new(&files, &cfg).resolve(&repo_path)?;
     let min_layer = fo.grants.iter().map(|g| g.layer_index).min();
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    for g in &fo.grants {
+        let owner = g.owner.to_string();
+        let kind = if fo.restricted_by.is_some() || Some(g.layer_index) == min_layer {
+            "direct"
+        } else {
+            "parent"
+        };
+        if seen.insert((owner.clone(), kind, &g.owners_file, g.line)) {
+            entries.push((
+                owner,
+                kind,
+                &g.owners_file,
+                g.line,
+                g.imported_from.as_deref(),
+            ));
+        }
+    }
 
     if args.json {
-        let mut seen = BTreeSet::new();
-        let mut owners = Vec::new();
-        for g in &fo.grants {
-            let owner_str = g.owner.to_string();
-            let kind = if fo.restricted_by.is_some() || Some(g.layer_index) == min_layer {
-                "direct"
-            } else {
-                "parent"
-            };
-            if seen.insert((owner_str.clone(), kind, g.owners_file.clone(), g.line)) {
-                owners.push(WhoOwnerJson {
-                    owner: owner_str,
-                    kind,
-                    file: &g.owners_file,
-                    line: g.line,
-                    imported_from: g.imported_from.as_deref(),
-                });
-            }
-        }
-        let payload = WhoJson {
-            path: &fo.path,
-            restricted_by: fo.restricted_by.as_deref(),
-            wildcard: fo.has_wildcard(),
-            unowned: !fo.is_covered(),
-            noparent: fo.noparent.as_ref().map(|n| WhoNoParentJson {
-                file: &n.owners_file,
-                line: n.line,
-                per_file: n.per_file,
-            }),
-            owners,
-            warnings: &fo.warnings,
-        };
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        let owners: Vec<_> = entries
+            .iter()
+            .map(|(o, k, f, l, imp)| json!({ "owner": o, "kind": k, "file": f, "line": l, "imported_from": imp }))
+            .collect();
+        let np = fo
+            .noparent
+            .as_ref()
+            .map(|n| json!({ "file": n.owners_file, "line": n.line }));
+        let v = json!({
+            "path": fo.path, "restricted_by": fo.restricted_by,
+            "wildcard": fo.has_wildcard(), "unowned": !fo.is_covered(),
+            "noparent": np, "owners": owners, "warnings": fo.warnings,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(ExitCode::SUCCESS);
     }
 
     println!("File: {}", fo.path);
-    if let Some(restricted) = &fo.restricted_by {
-        println!("Restricted by: owners.toml -> {restricted}");
+    if let Some(r) = &fo.restricted_by {
+        println!("Restricted by: owners.toml -> {r}");
     }
     if fo.has_wildcard() {
         println!("Owners: * (anyone; no review required)");
     } else if !fo.is_covered() {
         println!("Owners: (unowned)");
     } else {
-        let mut printed = BTreeSet::new();
-        for g in &fo.grants {
-            let owner_str = g.owner.to_string();
-            let kind = if fo.restricted_by.is_some() || Some(g.layer_index) == min_layer {
-                "direct"
-            } else {
-                "parent"
-            };
-            if !printed.insert((owner_str.clone(), g.owners_file.clone(), g.line)) {
-                continue;
-            }
-            match &g.imported_from {
-                Some(imp) => println!(
-                    "  {owner_str} [{kind}] ({}:{}, imported by {imp})",
-                    g.owners_file, g.line
-                ),
-                None => println!("  {owner_str} [{kind}] ({}:{})", g.owners_file, g.line),
+        for (o, k, f, l, imp) in &entries {
+            match imp {
+                Some(src) => println!("  {o} [{k}] ({f}:{l}, imported by {src})"),
+                None => println!("  {o} [{k}] ({f}:{l})"),
             }
         }
     }
     if let Some(np) = &fo.noparent {
         match np.line {
-            Some(line) => println!(
-                "Stopped inheritance: {}:{} (per-file set noparent)",
-                np.owners_file, line
+            Some(l) => println!(
+                "Stopped inheritance: {}:{l} (per-file set noparent)",
+                np.owners_file
             ),
             None => println!("Stopped inheritance: {} (set noparent)", np.owners_file),
         }
@@ -153,37 +102,29 @@ pub fn run(args: WhoArgs) -> Result<ExitCode> {
 }
 
 pub fn resolve_target_path(repo_root: &Path, cwd: &Path, raw: &str) -> Result<String> {
-    let root_canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let candidate = if Path::new(raw).is_absolute() {
+    let root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cand = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
-        cwd_canon.join(raw)
+        cwd.join(raw)
     };
-    let cleaned = normalize_lexical(&candidate);
-    let rel = cleaned.strip_prefix(&root_canon).with_context(|| {
-        format!(
-            "path {raw:?} is outside repository root {}",
-            repo_root.display()
-        )
-    })?;
+    let mut cleaned = PathBuf::new();
+    for comp in cand.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            c => cleaned.push(c.as_os_str()),
+        }
+    }
+    let rel = cleaned
+        .strip_prefix(&root)
+        .with_context(|| format!("path {raw:?} is outside repo root"))?;
     let s = rel.to_string_lossy().replace('\\', "/");
     if s.is_empty() {
         bail!("path {raw:?} points to repository root");
     }
     Ok(s)
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c.as_os_str()),
-        }
-    }
-    out
 }
