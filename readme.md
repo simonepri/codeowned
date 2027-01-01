@@ -14,17 +14,27 @@
   <a href="license"><img src="https://img.shields.io/github/license/simonepri/codeowned.svg" alt="license" /></a>
 </p>
 
-`codeowned` is a GitHub Action that checks whether a pull request has been approved by an owner of each changed file. Owners are listed in `OWNERS` files, which can be placed in any folder:
+`codeowned` is a GitHub Action that checks whether a pull request has been approved by an owner of each changed file. Owners are listed in `OWNERS` files, which can be placed in any folder. For example, a repository with these three files:
 
 ```text
-OWNERS                  @dave
-src/billing/OWNERS      @alice, @bob
-src/billing/invoice.rs  <- @alice, @bob or @dave can approve
-src/search/OWNERS       @carol
-src/search/index.rs     <- @carol or @dave can approve
+# OWNERS
+@dave
+
+# src/billing/OWNERS
+@alice
+@bob
+
+# src/search/OWNERS
+@carol
 ```
 
-The people in an `OWNERS` file can approve changes to any file in that folder and its subfolders. Here, @carol can approve changes in `src/search/`, and @dave, who is listed in the top folder, can approve changes anywhere.
+| Changed file             | Who can approve it    |
+| ------------------------ | --------------------- |
+| `src/billing/invoice.rs` | @alice, @bob or @dave |
+| `src/search/index.rs`    | @carol or @dave       |
+| `build.rs`               | @dave                 |
+
+The people in an `OWNERS` file can approve changes to any file in that folder and its subfolders. @dave is listed in the top folder, so @dave can approve changes anywhere.
 
 [Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work this way. In GitHub's `CODEOWNERS`, only the last matching line counts. Once `src/search/` has its own line, @dave can no longer approve changes there, unless that line also lists @dave.
 
