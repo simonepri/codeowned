@@ -24,9 +24,9 @@ src/search/OWNERS       @carol
 src/search/index.rs     <- @carol or @dave can approve
 ```
 
-The people in an `OWNERS` file can approve changes to any file in that folder and its subfolders. Here, @carol can approve changes in `src/search/`, and @dave can approve changes anywhere because the top folder's `OWNERS` file lists them.
+The people in an `OWNERS` file can approve changes to any file in that folder and its subfolders. Here, @carol can approve changes in `src/search/`, and @dave, who is listed in the top folder, can approve changes anywhere.
 
-[Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work this way. In GitHub's `CODEOWNERS`, only the last matching line counts. Once `src/search/` has its own line, @dave can no longer approve changes there unless they are listed on that line too.
+[Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work this way. In GitHub's `CODEOWNERS`, only the last matching line counts. Once `src/search/` has its own line, @dave can no longer approve changes there, unless that line also lists @dave.
 
 The action sets a commit status and updates a comment on the pull request:
 
