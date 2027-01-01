@@ -71,7 +71,7 @@ Reviews are requested from the direct owners in the closest `OWNERS` file. If on
 
 3. Add at least one owner to `OWNERS`, run `codeowned lint` and merge the files to your default branch.
 
-4. Protect your default branch (with a branch protection rule or repository ruleset) and require the `codeowned` status check. Pull requests targeting unprotected branches are skipped.
+4. Protect your default branch (with a branch protection rule or repository ruleset) and require the `codeowned` status check. Only pull requests into the default branch are checked; to check others, such as release branches, list them under `branches` in `owners.toml`.
 
 ### Workflows and permissions
 
@@ -162,6 +162,7 @@ One invalid line fails the whole `OWNERS` file with file name and line number. E
 `owners.toml` lives at the repository root. Unknown keys are errors.
 
 ```toml
+branches = ["release/*"]                # also check these branches (default: only the default branch)
 default_domain = "example.com"          # expands bob@ to bob@example.com (default: none)
 unowned = "allow"                       # "allow" (default) or "deny"
 self_approval = true                    # author who owns a file satisfies it (default: true)
@@ -178,6 +179,12 @@ bob = "bob-gh"                          # maps email local-part (under default_d
 ```
 
 Any email owner that cannot be mapped to a GitHub handle via `[identities]` is rejected by `codeowned lint` and `codeowned check`.
+
+### Branches
+
+`branches` always comes from the `owners.toml` on the default branch, so a pull request can't change which branches are checked. `*` doesn't match `/`, as in GitHub's branch rules.
+
+Protect every branch you list and require the `codeowned` status there. Listed branches that aren't protected are skipped with a warning, because anyone who can push could create one with their own `OWNERS` files. Each branch uses its own `OWNERS` files and its own other settings.
 
 ### Restricted files
 

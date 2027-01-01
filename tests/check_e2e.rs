@@ -14,6 +14,8 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct MockState {
     branch_protected: bool,
+    /// `owners.toml` on the default branch.
+    default_config: Option<String>,
     base_tip_sha: String,
     pr_number: u64,
     pr_author: String,
@@ -122,7 +124,10 @@ fn handle_connection(
 
     let (status, resp_json, extra_header) =
         route_request(method, path, full_path, &body_str, state, repo_dir);
-    let resp_body = resp_json.to_string();
+    let resp_body = match resp_json {
+        Value::String(text) => text,
+        other => other.to_string(),
+    };
     let link_hdr = extra_header
         .map(|link| format!("Link: {link}\r\n"))
         .unwrap_or_default();
@@ -235,6 +240,13 @@ fn route_request(
         let mut list = vec![pr_json(&st, st.pr_number, &st.pr_head_sha, &st.pr_base_sha)];
         list.extend(st.extra_prs.clone());
         return (200, Value::Array(list), None);
+    }
+
+    if method == "GET" && path == "/repos/my-org/repo/contents/owners.toml" {
+        return match &st.default_config {
+            Some(text) => (200, Value::String(text.clone()), None),
+            None => (404, json!({ "message": "Not Found" }), None),
+        };
     }
 
     if method == "GET" && path.starts_with("/repos/my-org/repo/branches/") {
@@ -464,7 +476,7 @@ fn pr_json(st: &MockState, number: u64, head_sha: &str, base_sha: &str) -> Value
         "base": {
             "ref": st.pr_base_ref,
             "sha": base_sha,
-            "repo": { "full_name": "my-org/repo" }
+            "repo": { "full_name": "my-org/repo", "default_branch": "main" }
         },
         "requested_reviewers": requested,
         "requested_teams": requested_teams
@@ -1290,31 +1302,56 @@ fn existing_commenters_not_rerequested() {
     assert_eq!(st.posted_review_requests[0]["reviewers"], json!(["bob"]));
 }
 
-#[test]
-fn unprotected_base_branch_skipped() {
+/// Checks a PR into `branch` and returns the verdict. The PR itself lists every branch.
+fn verdict_for_branch(branch: &str, protected: bool, default_config: Option<&str>) -> String {
     let repo = TestRepo::new();
     repo.write("OWNERS", "@alice\n");
-    repo.write("file.rs", "v1\n");
     let base_sha = repo.commit("base");
 
     repo.checkout_new("feature");
-    repo.write("file.rs", "v2\n");
+    repo.write("owners.toml", "branches = [\"**\"]\n");
     let head_sha = repo.commit("pr");
 
     let mut state = base_state(&base_sha, &head_sha, &["author", "alice"]);
-    state.branch_protected = false;
-    state.pr_base_ref = "attacker".into();
+    state.branch_protected = protected;
+    state.pr_base_ref = branch.into();
+    state.default_config = default_config.map(str::to_string);
     let mock = MockGitHub::start(&repo.path, state);
     let out_dir = TempDir::new().unwrap();
     let gh_out = out_dir.path().join("out");
 
-    assert!(run_check(&repo, &mock.base_url, 42, &gh_out)
-        .status
-        .success());
-    assert!(fs::read_to_string(&gh_out)
-        .unwrap()
-        .contains("verdict=skipped"));
-    assert!(mock.state.lock().unwrap().posted_statuses.is_empty());
+    let result = run_check(&repo, &mock.base_url, 42, &gh_out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = fs::read_to_string(&gh_out).unwrap();
+    let verdict = output.trim().strip_prefix("verdict=").unwrap().to_string();
+    let posted = !mock.state.lock().unwrap().posted_statuses.is_empty();
+    assert_eq!(posted, verdict != "skipped");
+    verdict
+}
+
+#[test]
+fn default_branch_is_always_checked() {
+    assert_eq!(verdict_for_branch("main", true, None), "waiting");
+    assert_eq!(verdict_for_branch("main", false, None), "waiting");
+}
+
+#[test]
+fn other_branches_are_checked_only_if_the_default_branch_lists_them() {
+    let config = Some("branches = [\"release/*\"]");
+    assert_eq!(verdict_for_branch("release/1", true, config), "waiting");
+    assert_eq!(verdict_for_branch("release/1/x", true, config), "skipped");
+    assert_eq!(verdict_for_branch("feature-base", true, config), "skipped");
+    assert_eq!(verdict_for_branch("release/1", true, None), "skipped");
+}
+
+#[test]
+fn listed_branch_without_protection_is_skipped() {
+    let config = Some("branches = [\"release/*\"]");
+    assert_eq!(verdict_for_branch("release/evil", false, config), "skipped");
 }
 
 #[test]
@@ -1380,13 +1417,14 @@ fn waiting_and_approved_prs(repo: &TestRepo) -> MockState {
     let head_sha = repo.commit("pr");
 
     let mut state = base_state(&base_sha, &head_sha, &["author", "alice"]);
+    state.default_config = Some("branches = [\"release\"]".into());
     state.extra_prs = vec![json!({
         "number": 43,
         "state": "open",
         "draft": false,
         "user": { "login": "author" },
         "head": { "ref": "feature", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
-        "base": { "ref": "release", "sha": base_sha, "repo": { "full_name": "my-org/repo" } },
+        "base": { "ref": "release", "sha": base_sha, "repo": { "full_name": "my-org/repo", "default_branch": "main" } },
         "requested_reviewers": [],
         "requested_teams": []
     })];
@@ -1586,6 +1624,7 @@ fn same_head_sha_on_two_protected_branches_evaluates_all_and_combines_status() {
     let mut state = base_state(&main_sha, &head_sha, &["author", "alice", "bob"]);
     state.protected_branches.insert("main".into(), true);
     state.protected_branches.insert("release".into(), true);
+    state.default_config = Some("branches = [\"release\"]".into());
     state.branch_tips.insert("main".into(), main_sha.clone());
     state.branch_tips.insert("release".into(), rel_sha.clone());
     state.pr_reviews.insert(
@@ -1593,13 +1632,14 @@ fn same_head_sha_on_two_protected_branches_evaluates_all_and_combines_status() {
         vec![json!({ "user": { "login": "alice" }, "state": "APPROVED", "commit_id": head_sha })],
     );
     state.pr_reviews.insert(43, vec![]);
+    state.default_config = Some("branches = [\"release\"]".into());
     state.extra_prs = vec![json!({
         "number": 43,
         "state": "open",
         "draft": false,
         "user": { "login": "author" },
         "head": { "ref": "feature", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
-        "base": { "ref": "release", "sha": rel_sha, "repo": { "full_name": "my-org/repo" } },
+        "base": { "ref": "release", "sha": rel_sha, "repo": { "full_name": "my-org/repo", "default_branch": "main" } },
         "requested_reviewers": [],
         "requested_teams": []
     })];
@@ -1668,6 +1708,7 @@ fn multi_pr_error_in_one_pr_still_comments_others_and_posts_error_status() {
     let mut state = base_state(&main_sha, &head_sha, &["author", "alice"]);
     state.protected_branches.insert("main".into(), true);
     state.protected_branches.insert("release".into(), true);
+    state.default_config = Some("branches = [\"release\"]".into());
     state.branch_tips.insert("main".into(), main_sha.clone());
     state.branch_tips.insert("release".into(), rel_sha.clone());
     state.extra_prs = vec![json!({
@@ -1676,7 +1717,7 @@ fn multi_pr_error_in_one_pr_still_comments_others_and_posts_error_status() {
         "draft": false,
         "user": { "login": "author" },
         "head": { "ref": "feature", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
-        "base": { "ref": "release", "sha": rel_sha, "repo": { "full_name": "my-org/repo" } },
+        "base": { "ref": "release", "sha": rel_sha, "repo": { "full_name": "my-org/repo", "default_branch": "main" } },
         "requested_reviewers": [],
         "requested_teams": []
     })];
@@ -1715,7 +1756,7 @@ fn stacked_and_closed_prs_ignored_and_fork_pr_fallback_works() {
             "draft": false,
             "user": { "login": "author" },
             "head": { "ref": "stack", "sha": "cccccccccccccccccccccccccccccccccccccccc", "repo": { "full_name": "my-org/repo" } },
-            "base": { "ref": "main", "sha": base_sha, "repo": { "full_name": "my-org/repo" } },
+            "base": { "ref": "main", "sha": base_sha, "repo": { "full_name": "my-org/repo", "default_branch": "main" } },
             "requested_reviewers": [],
             "requested_teams": []
         }),
@@ -1725,7 +1766,7 @@ fn stacked_and_closed_prs_ignored_and_fork_pr_fallback_works() {
             "draft": false,
             "user": { "login": "author" },
             "head": { "ref": "closed", "sha": head_sha, "repo": { "full_name": "my-org/repo" } },
-            "base": { "ref": "main", "sha": base_sha, "repo": { "full_name": "my-org/repo" } },
+            "base": { "ref": "main", "sha": base_sha, "repo": { "full_name": "my-org/repo", "default_branch": "main" } },
             "requested_reviewers": [],
             "requested_teams": []
         }),

@@ -103,7 +103,7 @@ fn base_when_reviewed(
         .iter()
         .find(|change| change.at.as_str() >= submitted_at);
     match next_change {
-        // A protected branch only moves forward, so its tip gives the same merge base.
+        // The branches we check only move forward, so its tip gives the same merge base.
         None => Ok(current.base_tip.into()),
         Some(change) if change.previous == pr.base.ref_name => Ok(current.base_tip.into()),
         Some(change) => client

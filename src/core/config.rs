@@ -73,6 +73,8 @@ pub struct RestrictedRule {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// Branches to check in addition to the default branch.
+    pub branches: Vec<Glob>,
     pub default_domain: Option<String>,
     pub unowned: UnownedPolicy,
     pub self_approval: bool,
@@ -86,6 +88,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            branches: Vec::new(),
             default_domain: None,
             unowned: UnownedPolicy::Allow,
             self_approval: true,
@@ -168,6 +171,10 @@ impl Config {
             }
             OwnerRef::Email(email) => Ok(self.lookup_email(email)),
         }
+    }
+
+    pub fn lists_branch(&self, branch: &str) -> bool {
+        self.branches.iter().any(|glob| glob.matches(branch))
     }
 
     pub fn is_trusted_pusher(&self, login: &str) -> bool {

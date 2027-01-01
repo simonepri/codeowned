@@ -16,6 +16,7 @@
 
 use anyhow::{bail, Result};
 use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
 
 #[derive(Debug, Clone)]
 enum Matcher {
@@ -24,7 +25,8 @@ enum Matcher {
 }
 
 /// Java NIO-compatible glob matcher backed by a linear-time finite automaton (`regex`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Glob {
     raw: String,
     matcher: Matcher,
@@ -36,6 +38,13 @@ impl PartialEq for Glob {
     }
 }
 impl Eq for Glob {}
+
+impl TryFrom<String> for Glob {
+    type Error = String;
+    fn try_from(pattern: String) -> std::result::Result<Self, String> {
+        Self::parse_root(&pattern).map_err(|e| e.to_string())
+    }
+}
 
 impl Glob {
     /// Compiles a plain anchored glob pattern.

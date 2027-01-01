@@ -84,7 +84,7 @@ struct ParallelLookups {
     reviewed_diffs: Vec<Option<ReviewedDiff>>,
 }
 
-/// Evaluates all open protected-base PRs sharing the target head commit and posts one status.
+/// Evaluates all covered open PRs sharing the target head commit and posts one status.
 pub fn run(args: CheckArgs) -> Result<ExitCode> {
     let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
     if token.is_empty() && !args.dry_run {
@@ -98,7 +98,7 @@ pub fn run(args: CheckArgs) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let targets = filter_protected_prs(&client, &repo, all_prs)?;
+    let targets = select_covered_prs(&client, &repo, all_prs)?;
     if targets.is_empty() {
         write_output("verdict", "skipped")?;
         return Ok(ExitCode::SUCCESS);
@@ -240,32 +240,50 @@ fn extract_head_owner_branch(pr: &PullRequest) -> Option<(String, String)> {
     Some((owner, pr.head.ref_name.clone()))
 }
 
-fn filter_protected_prs(
+/// Keeps the PRs into the default branch or into a protected branch listed in `branches`.
+fn select_covered_prs(
     client: &GitHubClient,
     repo: &str,
     prs: Vec<PullRequest>,
 ) -> Result<Vec<PullRequestTarget>> {
+    // `branches` always comes from the default branch, so a PR can't change what is checked.
+    let mut default_config: Option<Config> = None;
     let mut branch_cache: HashMap<String, (bool, String)> = HashMap::new();
     let mut targets = Vec::new();
     for pull_request in prs {
-        validate_git_arg(&pull_request.base.ref_name, "base branch")?;
+        let (number, branch) = (pull_request.number, &pull_request.base.ref_name);
+        validate_git_arg(branch, "base branch")?;
         validate_sha(&pull_request.head.sha)?;
         validate_sha(&pull_request.base.sha)?;
-        let (protected, base_tip_sha) =
-            if let Some(cached) = branch_cache.get(&pull_request.base.ref_name) {
-                cached.clone()
-            } else {
-                let info = client.get_branch(repo, &pull_request.base.ref_name)?;
-                validate_sha(&info.1)?;
-                branch_cache.insert(pull_request.base.ref_name.clone(), info.clone());
-                info
-            };
-        if !protected {
-            println!(
-                "skipping PR #{}: base branch '{}' is not protected",
-                pull_request.number, pull_request.base.ref_name
-            );
+
+        let is_default = pull_request.targets_default_branch()?;
+        if !is_default {
+            if default_config.is_none() {
+                let text = client.read_default_branch_file(repo, "owners.toml")?;
+                default_config = Some(Config::parse(&text.unwrap_or_default())?);
+            }
+            if !default_config
+                .as_ref()
+                .is_some_and(|config| config.lists_branch(branch))
+            {
+                println!("skipping PR #{number}: '{branch}' is not in `branches` in owners.toml");
+                continue;
+            }
+        }
+
+        if !branch_cache.contains_key(branch) {
+            branch_cache.insert(branch.clone(), client.get_branch(repo, branch)?);
+        }
+        let (protected, base_tip_sha) = branch_cache[branch].clone();
+        validate_sha(&base_tip_sha)?;
+        if !protected && !is_default {
+            // Anyone who can push could create this branch with their own OWNERS files, and the
+            // status would also count for a PR with the same commit into another branch.
+            eprintln!("warning: skipping PR #{number}: branch '{branch}' is not protected");
             continue;
+        }
+        if !protected {
+            eprintln!("warning: '{branch}' is not protected, so GitHub won't block merging");
         }
         targets.push(PullRequestTarget {
             pull_request,

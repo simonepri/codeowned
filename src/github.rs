@@ -67,6 +67,18 @@ pub struct GitRef {
     pub repo: Option<Value>,
 }
 
+impl PullRequest {
+    pub fn targets_default_branch(&self) -> Result<bool> {
+        let default_branch = self
+            .base
+            .repo
+            .as_ref()
+            .and_then(|repo| repo["default_branch"].as_str())
+            .context("pull request has no default branch")?;
+        Ok(self.base.ref_name == default_branch)
+    }
+}
+
 /// GitHub pull request review entry.
 #[derive(Debug, Deserialize)]
 pub struct GhReview {
@@ -147,6 +159,17 @@ impl GitHubClient {
         }
         prs.retain(|pr| pr.state == "open" && pr.head.sha == sha);
         Ok(prs)
+    }
+
+    /// Reads a file from the default branch, or returns `None` if it doesn't exist.
+    pub fn read_default_branch_file(&self, repo: &str, path: &str) -> Result<Option<String>> {
+        let (status, _, body) =
+            self.http("GET", &format!("/repos/{repo}/contents/{path}"), None)?;
+        if status == 404 {
+            return Ok(None);
+        }
+        check_status(status, &body, path)?;
+        Ok(Some(body))
     }
 
     pub fn get_branch(&self, repo: &str, branch: &str) -> Result<(bool, String)> {
@@ -466,7 +489,8 @@ impl GitHubClient {
         let mut builder = ureq::http::Request::builder()
             .method(method)
             .uri(url)
-            .header("Accept", "application/vnd.github+json")
+            // JSON everywhere, except that file contents come as plain text.
+            .header("Accept", "application/vnd.github.raw+json")
             .header("User-Agent", "codeowned")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if !self.token.is_empty() {

@@ -6,6 +6,7 @@ fn empty_config_uses_safe_defaults() {
     assert_eq!(cfg.unowned, UnownedPolicy::Allow);
     assert!(cfg.self_approval);
     assert_eq!(cfg.request_reviews, RequestReviews::Direct);
+    assert!(cfg.branches.is_empty());
     assert!(cfg.trusted_pushers.is_empty());
     assert!(cfg.restricted.is_empty());
     assert!(cfg.identities.is_empty());
@@ -39,6 +40,16 @@ Bob = "Bob-GH"
     // Root glob **/*.sql matches both direct children and nested files.
     assert!(cfg.restricted[0].files[0].0.matches("src/product/a.sql"));
     assert!(cfg.restricted[0].files[0].0.matches("src/product/a/b.sql"));
+}
+
+#[test]
+fn branches_are_globs() {
+    let cfg = Config::parse("branches = [\"next\", \"release/*\"]").unwrap();
+    assert!(cfg.lists_branch("next"));
+    assert!(cfg.lists_branch("release/1.0"));
+    assert!(!cfg.lists_branch("release/1.0/fix"));
+    assert!(!cfg.lists_branch("my-next"));
+    assert!(Config::parse("branches = [\"release/[\"]").is_err());
 }
 
 #[test]
