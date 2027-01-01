@@ -9,7 +9,7 @@ permissions: {}
 jobs:
   # Never runs. Starting this workflow is enough to trigger owners.yml.
   trigger:
-    if: false
+    if: github.event_name != 'pull_request_review'
     runs-on: ubuntu-latest
     steps:
       - run: "true"
