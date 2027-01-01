@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -26,12 +27,33 @@ pub enum MigrationSource {
     CodeownersPlus,
 }
 
-/// Scaffolds starter `owners.toml`/`OWNERS`/workflows or migrates from an existing tool.
+/// Creates the config, `OWNERS` files and workflows, from scratch or from another tool's rules.
 pub fn run(args: InitArgs) -> Result<ExitCode> {
-    let cwd = std::env::current_dir()?;
-    let repo_root = find_repo_root(&cwd)?;
+    let repo_root = find_repo_root(&std::env::current_dir()?)?;
+    let workflow = |content: &str| {
+        // Use the action of the same release as this binary.
+        content.replace("@vVERSION", concat!("@v", env!("CARGO_PKG_VERSION")))
+    };
+    let mut files = BTreeMap::from([
+        (
+            ".github/workflows/owners.yml".to_string(),
+            workflow(templates::WORKFLOW_OWNERS),
+        ),
+        (
+            ".github/workflows/owners-review.yml".to_string(),
+            workflow(templates::WORKFLOW_OWNERS_REVIEW),
+        ),
+    ]);
+
     let Some(source) = args.from else {
-        return init_fresh(&repo_root, args.force);
+        files.insert("owners.toml".into(), templates::OWNERS_TOML.into());
+        files.insert("OWNERS".into(), templates::ROOT_OWNERS.into());
+        write_files(&repo_root, &files, args.force)?;
+        for path in files.keys() {
+            println!("created {path}");
+        }
+        println!("next: add at least one owner to OWNERS, then run `codeowned lint`");
+        return Ok(ExitCode::SUCCESS);
     };
 
     let tracked = list_tracked_files(&repo_root)?;
@@ -40,7 +62,9 @@ pub fn run(args: InitArgs) -> Result<ExitCode> {
         MigrationSource::CodeownersPlus => codeowners_plus::convert(&repo_root, &tracked)?,
     };
     let comparison = migrate::compare(&migration)?;
-    migrate::write_files(&repo_root, &migration, args.force)?;
+    files.insert("owners.toml".into(), migration.owners_toml.clone());
+    files.extend(migration.owners_files.clone());
+    write_files(&repo_root, &files, args.force)?;
     for warning in &migration.warnings {
         eprintln!("warning: {warning}");
     }
@@ -48,35 +72,18 @@ pub fn run(args: InitArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn init_fresh(repo_root: &Path, force: bool) -> Result<ExitCode> {
-    let files = [
-        ("owners.toml", templates::OWNERS_TOML),
-        ("OWNERS", templates::ROOT_OWNERS),
-        (".github/workflows/owners.yml", templates::WORKFLOW_OWNERS),
-        (
-            ".github/workflows/owners-review.yml",
-            templates::WORKFLOW_OWNERS_REVIEW,
-        ),
-    ];
-    for (rel, _) in &files {
-        let path = repo_root.join(rel);
-        if path.exists() && !force {
-            bail!(
-                "{} already exists (pass --force to overwrite)",
-                path.display()
-            );
+fn write_files(repo_root: &Path, files: &BTreeMap<String, String>, force: bool) -> Result<()> {
+    if let Some(path) = files.keys().find(|path| repo_root.join(path).exists()) {
+        if !force {
+            bail!("{path} already exists (pass --force to overwrite)");
         }
     }
-    for (rel, content) in &files {
-        let path = repo_root.join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    for (path, content) in files {
+        let path = repo_root.join(path);
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
         }
-        // Generated workflows use the action of the same release as this binary.
-        let content = content.replace("@vVERSION", concat!("@v", env!("CARGO_PKG_VERSION")));
-        fs::write(&path, content)?;
-        println!("created {rel}");
+        fs::write(path, content)?;
     }
-    println!("next: add at least one owner to OWNERS, then run `codeowned lint`");
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }

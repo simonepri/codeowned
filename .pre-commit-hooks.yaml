@@ -4,5 +4,5 @@
   entry: codeowned lint
   language: rust
   files: (^|/)(owners\.toml|OWNERS|.*_OWNERS|OWNERS_.*)$
-  pass_filenames: true
+  pass_filenames: false
   stages: [pre-commit]

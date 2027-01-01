@@ -209,6 +209,8 @@ fn init_fresh_and_codeowners_migration_globs_and_comparison() {
         "{}",
         String::from_utf8_lossy(&res.stderr)
     );
+    let workflows = gh_repo.path.join(".github/workflows");
+    assert!(workflows.join("owners.yml").exists() && workflows.join("owners-review.yml").exists());
     // A6: generated owners.toml does not emit `identity = "github"`.
     let gen_toml = fs::read_to_string(gh_repo.path.join("owners.toml")).unwrap();
     assert!(!gen_toml.contains("identity"), "{gen_toml}");

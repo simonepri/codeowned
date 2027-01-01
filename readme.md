@@ -14,47 +14,95 @@
   <a href="license"><img src="https://img.shields.io/github/license/simonepri/codeowned.svg" alt="license" /></a>
 </p>
 
-`codeowned` is a GitHub Action that checks whether a pull request has been approved by the owners of the files it changes. Owners are listed in `OWNERS` files, which can be placed in any folder:
+`codeowned` is a GitHub Action that checks whether a pull request has been approved by an owner of each changed file. Owners are listed in `OWNERS` files, which can be placed in any folder:
 
 ```text
 OWNERS                  @dave
-src/billing/OWNERS      @alice @bob
+src/billing/OWNERS      @alice, @bob
 src/billing/invoice.rs  <- @alice, @bob or @dave can approve
 src/search/OWNERS       @carol
 src/search/index.rs     <- @carol or @dave can approve
 ```
 
-An `OWNERS` file applies to its folder and everything below it, in addition to the `OWNERS` files of the folders above. This is how [Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work. In GitHub's `CODEOWNERS`, only the last matching line counts, so the owners of a parent folder have to be repeated on every line below it.
+An `OWNERS` file applies to its folder and everything below it, in addition to the `OWNERS` files of the folders above. This is how [Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work. In GitHub's `CODEOWNERS`, all rules live in one file and only the last matching line counts, so parent owners have to be repeated on every rule below them.
 
-The action sets a commit status and posts a comment on the pull request:
+The action sets a commit status and updates a comment on the pull request:
 
-> ### ⏳ 1 of 3 files still need an owner's approval
+> ### ⏳ 1 of 2 files still needs an owner's approval
 >
-> |     | Files                     | Direct owners | Approvers     |
-> | --- | ------------------------- | ------------- | ------------- |
-> | ⏳  | `src/search/index.rs`     | @carol        | None yet      |
-> | 🟡  | `src/billing/invoice.rs`  | alice, bob    | dave (parent) |
-> | ✅  | `src/billing/receipts.rs` | alice, bob    | alice         |
+> |     | Files                    | Direct owners | Approvers |
+> | --- | ------------------------ | ------------- | --------- |
+> | ⏳  | `src/search/index.rs`    | @carol        | None yet  |
+> | ✅  | `src/billing/invoice.rs` | alice, bob    | alice     |
 
-Reviews are requested from the direct owners, which are the ones in the closest `OWNERS` file. 🟡 means that only an owner from a parent folder has approved.
+Reviews are requested from the direct owners in the closest `OWNERS` file. If only an owner from a parent folder approves, the check still passes and the row shows 🟡.
 
 ## Setup
 
-Install the CLI with Cargo, or download a binary for Linux or macOS from the [latest release](https://github.com/simonepri/codeowned/releases/latest):
+1. Install the CLI with Cargo, or download a binary for Linux or macOS from the [latest release](https://github.com/simonepri/codeowned/releases/latest):
 
-```bash
-cargo install codeowned
+   ```bash
+   cargo install codeowned
+   ```
+
+2. Create `OWNERS`, `owners.toml` and two workflows in `.github/workflows/`:
+
+   ```bash
+   codeowned init
+   ```
+
+   To convert existing rules, run `codeowned init --from codeowners` or `codeowned init --from codeowners-plus` instead. It lists every file where the people who can approve would change.
+
+3. Add at least one owner to `OWNERS`, run `codeowned lint` and merge the files to your default branch.
+
+4. Protect your default branch (with a branch protection rule or repository ruleset) and require the `codeowned` status check. Pull requests targeting unprotected branches are skipped.
+
+### Workflows and permissions
+
+`codeowned init` generates two workflows that run without checking out the repository:
+
+- `.github/workflows/owners.yml` runs on `pull_request_target` and `workflow_run` (for `Owners review`), with `contents: read`, `pull-requests: write` and `statuses: write`.
+- `.github/workflows/owners-review.yml` runs on `pull_request_review` with `permissions: {}` and triggers `owners.yml`, so pull request branches never gain write permissions on review events.
+
+Anyone who can merge changes to `owners.toml` or the workflows controls future checks, so make sure their owners are people you trust.
+
+In your branch protection rule or ruleset, leave **Dismiss stale pull request approvals when new commits are pushed** off. That GitHub setting drops every approval on any push or rebase; use `reapprove_changed_files` in `owners.toml` instead.
+
+### Basic and hardened setup
+
+| Setup    | What you configure                                                                                                         | What it protects against                                                             |
+| -------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Basic    | The two workflows generated by `codeowned init` using `secrets.GITHUB_TOKEN`                                               | Mistakes and outside contributors                                                    |
+| Hardened | A GitHub App token passed to `token`, required status check pinned to that App, and `Members: read` if `@org/team` is used | Write-access contributors modifying workflow files or posting forged commit statuses |
+
+When using a GitHub App token, pin the required `codeowned` status check to that App in your branch protection rule or ruleset. Otherwise any user or workflow with `statuses: write` can post a passing status under the same name. Using `@org/team` in `OWNERS` files also requires a token with organization `Members: read` permission.
+
+<details>
+<summary>Action inputs and outputs</summary>
+
+The action downloads a prebuilt binary for Linux or macOS (x86-64 or ARM) and caches it in GitHub Actions. Its SHA-256 checksum is pinned in `action.yml` and verified on every run, including cache hits.
+
+| Input         | Default               | Description                                                |
+| ------------- | --------------------- | ---------------------------------------------------------- |
+| `token`       | `${{ github.token }}` | GitHub API token                                           |
+| `status-name` | `codeowned`           | Commit status context name                                 |
+| `post-status` | `true`                | Set to `false` when another workflow step posts the status |
+
+Output: `verdict` is one of `approved`, `waiting`, `skipped` or `error`. Only `approved` means owners approved the pull request; custom workflows must never treat `skipped` or `error` as passing.
+
+</details>
+
+### Pre-commit hook
+
+Add this to `.pre-commit-config.yaml` to run `codeowned lint` locally when ownership files change:
+
+```yaml
+repos:
+  - repo: https://github.com/simonepri/codeowned
+    rev: v0.1.0
+    hooks:
+      - id: codeowned-lint
 ```
-
-Then run this in your repository:
-
-```bash
-codeowned init
-```
-
-It creates an `OWNERS` file, `owners.toml` and two GitHub workflows. Add at least one owner to `OWNERS` and merge the files. To block merging without approval, make the `codeowned` status required on your main branch. [GitHub Actions setup](docs/setup.md) explains the permissions and the action's inputs.
-
-To convert existing rules, use `codeowned init --from codeowners` or `codeowned init --from codeowners-plus`. It lists the files where the set of people who can approve would change.
 
 ## `OWNERS` files
 
@@ -62,30 +110,98 @@ To convert existing rules, use `codeowned init --from codeowners` or `codeowned 
 # src/billing/OWNERS
 @alice
 @my-org/billing
+bob@                              # expands with default_domain in owners.toml
 file:/src/finance/OWNERS          # also the owners listed in this file
 per-file *.md=*                   # anyone can approve Markdown files
-per-file rates.toml=@bob          # @bob can also approve this file
+per-file rates.toml=@carol        # @carol can also approve this file
+per-file BUILD=set noparent
+per-file BUILD=@alice,@carol
 ```
 
-`set noparent` stops a folder from inheriting the owners of the folders above it. It requires at least two owners, so that the folder isn't stuck when one of them leaves.
+### Supported lines
 
-To limit who can approve certain files regardless of the `OWNERS` files, add them to `owners.toml`:
+- **Comments and blank lines**: `#` starts a comment to the end of the line.
+- **Owners**: `@handle`, `@org/team`, full email (`alice@example.com`), short email (`bob@`, expanded with `default_domain`), or `*` (anyone; no review required). One owner per line.
+- **File-level `set noparent`**: stops inheriting owners from parent folders for files in this folder and its subfolders (including `OWNERS` files).
+- **Global imports**:
+  - `file:<path>` imports global owners (and their transitive global owners) only, ignoring `per-file` rules and `set noparent` in the target file.
+  - `include <path>` imports global owners, `per-file` rules and `set noparent`.
+  - Imported files must be named `OWNERS`, `<PREFIX>_OWNERS` or `OWNERS_<suffix>`. Paths starting with `/` resolve from the repository root; relative paths resolve from the importing file's folder and cannot escape the repository with `..`.
+  - **Import trust**: importing a file delegates approval authority to whoever can approve edits to that target file. Keep imported files under `set noparent` or trusted folder owners.
+- **`per-file <globs>=<action>`**:
+  - `<globs>` is a comma-separated list of Java NIO globs (`*` stops at `/`, `**` crosses `/`, `?`, `{a,b}`, `[...]`, `[!...]`, `\`). Spaces around commas are trimmed, and every glob is matched as `{**/,}<glob>` relative to the `OWNERS` file's folder (so `*.md` matches in that folder and any subfolder). Leading `/` is rejected.
+  - `<action>` is a comma-separated list of owners, `*`, `set noparent` or `file:<path>`. `include` is disallowed in `per-file` rules.
+  - Matching `per-file ...=set noparent` drops folder owners and parent folders for matching files, while other matching `per-file` rules in the same file still apply.
+
+One invalid line fails the whole `OWNERS` file with file name and line number. Every `OWNERS` file must contain at least one rule.
+
+### `set noparent` safeguards
+
+- Adding or modifying a `set noparent` rule fails if it leaves fewer than two owners with write access to the repository (counting expanded teams and imports; `*` also passes).
+- If a touched file sits under an existing `set noparent` rule that has since dropped below two owners with write access, the pull request comment includes a warning.
+- If a `set noparent` `OWNERS` file becomes stuck with zero active owners, root owners can recover it without admin bypass by temporarily adding a `[[restricted]]` entry for that `OWNERS` file in `owners.toml`, merging the fix, and then removing the `[[restricted]]` entry.
+
+## `owners.toml`
+
+`owners.toml` lives at the repository root. Unknown keys are errors.
 
 ```toml
+default_domain = "example.com"          # expands bob@ to bob@example.com (default: none)
+unowned = "allow"                       # "allow" (default) or "deny"
+self_approval = true                    # author who owns a file satisfies it (default: true)
+request_reviews = "direct"              # "direct" (default), "all" or "none"
+reapprove_changed_files = "restricted"  # "restricted" (default), "all" or "none"
+trusted_pushers = ["my-bot[bot]"]       # accounts that may push without disabling self-approval (default: [])
+
 [[restricted]]
-files = ["src/**/*.sql"]
-owners = "/owners/DATABASE_OWNERS"
+files = ["src/**/*.sql"]                # root-anchored globs; **/ matches zero or more folders
+owners = "/owners/DATABASE_OWNERS"      # OWNERS file naming the required owners
+
+[identities]
+bob = "bob-gh"                          # maps email local-part (under default_domain) or full email
 ```
 
-See [Format and configuration](docs/format.md) for the full syntax and all settings.
+Any email owner that cannot be mapped to a GitHub handle via `[identities]` is rejected by `codeowned lint` and `codeowned check`.
+
+### Restricted files
+
+A subfolder's `OWNERS` file can always add owners, and they can approve everything in that subfolder. That is a problem for files that need a specific reviewer wherever they are, such as database migrations that the database team has to approve.
+
+With the `[[restricted]]` entry above, only the owners listed in `/owners/DATABASE_OWNERS` can approve `.sql` files in `src/`. All other `OWNERS` rules are ignored for those files. This is an addition of `codeowned`; the `OWNERS` format used by Google's projects doesn't have it. A file can only match one entry.
+
+Restricted `files` patterns are root-anchored and treat `**/` as zero or more folders, so `src/**/*.sql` also matches `src/a.sql`. Leading `/` and bare patterns with `*` and no `/` (such as `"*.sql"`, other than `"**"`) are rejected. Keep the folder holding each `owners` target tightly owned, because whoever can edit that file controls who can approve restricted paths.
+
+### Adoption defaults
+
+When `owners.toml` or the root `OWNERS` file does not yet exist on the base branch, `codeowned` uses the defaults above. Files covered by an `OWNERS` file still require their owners (including when all listed owners lost write access), while uncovered files pass unless `unowned = "deny"` is set.
 
 ## How approvals work
 
-- The `OWNERS` files are read from the base branch, so changes to them only apply after they are merged.
-- Authors can approve their own changes to files they own, unless someone else pushed to the branch. Set `self_approval = false` to turn this off.
-- An approval covers the files that were in the pull request when it was given, not files added later.
-- If the pull request later changes an approved file in a different way, restricted files need a new approval and other files don't. Set `reapprove_changed_files` to `"all"` or `"none"` to change this. A rebase, or merging a lower pull request in a stack, doesn't count as a different change.
+- `OWNERS` files and `owners.toml` are read from the base branch, so changes to them apply only after they are merged.
+- Only owners with write access to the repository can approve. Authors satisfy files they own unless another account (outside `trusted_pushers`) pushed to the branch or an owner requested changes. Set `self_approval = false` in `owners.toml` to turn this off.
+- An approval covers only the files that were in the pull request when it was given. Files added later still need approval.
+- Moving a file requires approval from owners of both the old path and the new path.
 - An invalid line in an `OWNERS` file fails the check.
+
+### Changes after an approval
+
+`reapprove_changed_files` decides what happens when a later push makes a different change to an already approved file:
+
+- `"restricted"` (default): files matching a `[[restricted]]` entry need a new approval; other files keep theirs.
+- `"all"`: every changed file needs a new approval.
+- `"none"`: approvals stay.
+
+Files where the pull request still makes the same change (the same added and removed lines with the same three lines around them) keep their approval in every case, including after a rebase or a merge from the base branch. The comment names owners who approved an earlier version and requests their review again.
+
+### Stacked pull requests
+
+When the lower pull request of a stack merges and GitHub retargets the upper pull request to the new base branch:
+
+- Approvals on the upper pull request stay for files whose change stayed the same.
+- Files from the lower pull request need no second approval once they are identical on the base branch.
+- Files the reviewer never saw (because the lower pull request did not merge or changed before merging) need approval.
+
+If GitHub no longer has push history for the earlier base branch, the approval does not count and the log says why.
 
 ## Commands
 
@@ -94,7 +210,7 @@ See [Format and configuration](docs/format.md) for the full syntax and all setti
 | `codeowned who <path>` | Show who can approve a file and where that is defined                  |
 | `codeowned lint`       | Validate the `OWNERS` files and `owners.toml`                          |
 | `codeowned init`       | Create the initial files, or convert them from another tool            |
-| `codeowned check`      | Check a pull request and report the result. Used by the GitHub Action. |
+| `codeowned check`      | Check a pull request and report the result (used by the GitHub Action) |
 
 ```console
 $ codeowned who src/billing/invoice.rs
@@ -106,22 +222,21 @@ File: src/billing/invoice.rs
 
 ## Alternatives
 
-| Feature                             | codeowned       | GitHub `CODEOWNERS`  | Codeowners Plus    | Gerrit `code-owners` | Prow        |
-| ----------------------------------- | --------------- | -------------------- | ------------------ | -------------------- | ----------- |
-| Works on GitHub                     | Yes             | Yes                  | Yes                | No                   | Yes         |
-| Needs a server                      | No              | No                   | No                 | Gerrit               | Prow        |
-| Rules live in each folder           | Yes             | No                   | Yes                | Yes                  | Yes         |
-| Parent owners can approve too       | Yes             | No (last match wins) | No (one rule wins) | Yes                  | Yes         |
-| Folder can opt out of parents       | Yes             | n/a                  | n/a                | Yes                  | Yes         |
-| Rules for single files or patterns  | Yes             | Yes                  | Yes                | Yes                  | Yes         |
-| Share a list of owners              | Import a file   | Teams                | Teams              | Import a file        | Aliases     |
-| GitHub teams                        | Yes             | Yes                  | Yes                | n/a                  | No          |
-| Require approval from two groups    | No              | No                   | Yes (`&`)          | No                   | No          |
-| Author can approve own files        | On by default   | No                   | Optional           | Optional             | Optional    |
-| Bad line in rules file              | Fails the check | Line skipped         | Line skipped       | Blocks submitting    | Not checked |
-| Moving a file needs old path owners | Yes             | Not checked          | No                 | Yes                  | Not checked |
+|                                               | codeowned             | GitHub `CODEOWNERS` | Codeowners Plus    | Gerrit `code-owners` | Prow             |
+| --------------------------------------------- | --------------------- | ------------------- | ------------------ | -------------------- | ---------------- |
+| Runs on                                       | GitHub Actions        | GitHub              | GitHub Actions     | Gerrit server        | Your own server  |
+| Time until the result shows on a pull request | 🟢 10-20 s (estimate) | 🟢 Immediate        | 🟡 10-45 s         | 🟢 Immediate         | 🟡 35-90 s       |
+| Rules in each folder                          | ✅                    | ❌                  | ✅                 | ✅                   | ✅               |
+| Parent owners can approve too                 | ✅                    | ❌ Last match wins  | ❌ One rule wins   | ✅                   | ✅               |
+| Folder can opt out of parent owners           | ✅                    | -                   | -                  | ✅                   | ✅               |
+| Shared lists of owners                        | ✅ Files, teams       | 🟡 Teams            | 🟡 Teams           | ✅ Files             | ✅ Aliases       |
+| GitHub teams                                  | ✅                    | ✅                  | ✅                 | -                    | ❌               |
+| Approval from two groups                      | ❌                    | ❌                  | ✅                 | ❌                   | ❌               |
+| Authors can approve their own files           | ✅                    | ❌                  | ✅ Off by default  | ✅ Off by default    | ✅               |
+| Invalid rules are reported                    | ✅ Fails the check    | ❌ Line is skipped  | ❌ Line is skipped | ✅ Blocks submitting | 🟡 With a plugin |
+| Moving a file needs the old folder's owners   | ✅                    | 🟡 Not documented   | ❌                 | ✅                   | ❌               |
 
-Based on each tool's documentation as of December 2026.
+Based on each tool's documentation and source as of December 2026. The times include waiting for a runner and depend on your repository. Those for Codeowners Plus and Prow were measured on recent pull requests in the Codeowners Plus and Kubernetes repositories, and the others are estimates.
 
 ## License
 

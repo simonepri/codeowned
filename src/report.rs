@@ -18,15 +18,11 @@ pub fn headline_text(v: &Verdict) -> String {
     let noun = if total == 1 { "file" } else { "files" };
     match v.status {
         OverallStatus::Waiting => {
-            let verb = if total == 1 && waiting == 1 {
-                "still needs"
-            } else {
-                "still need"
-            };
-            format!("{waiting} of {total} {noun} {verb} an owner's approval")
+            let verb = if waiting == 1 { "needs" } else { "need" };
+            format!("{waiting} of {total} {noun} still {verb} an owner's approval")
         }
         OverallStatus::ApprovedParentOnly => {
-            let verb = if total == 1 { "has" } else { "have" };
+            let verb = if p_only == 1 { "has" } else { "have" };
             format!("Approved, but {p_only} of {total} {noun} {verb} no direct owner approval")
         }
         OverallStatus::Approved => "Approved by owners".into(),

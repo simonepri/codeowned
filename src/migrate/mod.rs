@@ -11,7 +11,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 use crate::core::config::{Config, UnownedPolicy};
 use crate::core::files::OwnershipFiles;
@@ -37,28 +37,6 @@ pub struct Comparison {
     same_count: usize,
     more: BTreeMap<(String, String), Vec<String>>,
     fewer: BTreeMap<(String, String), Vec<String>>,
-}
-
-/// Writes the generated files. Checks all of them first, so a conflict leaves nothing half-written.
-pub fn write_files(repo_root: &Path, migration: &Migration, force: bool) -> Result<()> {
-    let mut files = migration.owners_files.clone();
-    files.insert("owners.toml".into(), migration.owners_toml.clone());
-    for path in files.keys().map(|rel| repo_root.join(rel)) {
-        if path.exists() && !force {
-            bail!(
-                "{} already exists (pass --force to overwrite)",
-                path.display()
-            );
-        }
-    }
-    for (rel, content) in files {
-        let path = repo_root.join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, content)?;
-    }
-    Ok(())
 }
 
 /// Resolves every tracked file with the generated rules and compares it with the old tool.
