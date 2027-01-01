@@ -24,7 +24,9 @@ src/search/OWNERS       @carol
 src/search/index.rs     <- @carol or @dave can approve
 ```
 
-An `OWNERS` file applies to its folder and everything below it, in addition to the `OWNERS` files of the folders above. This is how [Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work. In GitHub's `CODEOWNERS`, all rules live in one file and only the last matching line counts, so parent owners have to be repeated on every rule below them.
+The people in an `OWNERS` file can approve changes to any file in that folder and its subfolders. Here, @carol can approve changes in `src/search/`, and @dave can approve changes anywhere because the top folder's `OWNERS` file lists them.
+
+[Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/code_reviews.md#owners-files), Android and Google's internal repository work this way. In GitHub's `CODEOWNERS`, only the last matching line counts. Once `src/search/` has its own line, @dave can no longer approve changes there unless they are listed on that line too.
 
 The action sets a commit status and updates a comment on the pull request:
 
