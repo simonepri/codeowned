@@ -1,0 +1,2 @@
+[alias]
+smoke = "test --release --test smoke -- --ignored --nocapture"
